@@ -1,0 +1,214 @@
+-- Independent successful diagnostic-field grammar.
+--
+-- Each nonzero identifier owns exactly one terminated String.
+-- The empty suffix of the field list owns the final code zero.
+-- There are no bytes following that zero.
+--
+-- The public decoder theorem also requires a nonempty list and
+-- establishes both caller and library bounds.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes
+from Rattle.pg_wire.specs.CString use Cut, cut, cut_sound
+
+from Rattle.pg_wire.specs.Diagnostic use
+    Field, Items, Answer, Continue,
+    entry, first, finish, advance, run, walk, decode
+
+from Rattle.pg_wire.types use TooManyFields
+
+from RattleGenerated.Prelude use
+    Bool, [], Option, None, Some, Ok, Err,
+    cond, false, length, refl, true, ℕ,
+    ◌-◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+
+from RattleOwnership.References use RefValue
+from Rattle.std.specs.System.Path.Parts use Lacks
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Independent grammar
+
+abbrev pub FieldList : Items → Bytes → Type 0
+
+FieldList [] xs = xs ≡ [ 0 ]
+
+FieldList (p ∷ ps) xs =
+    (rest : Bytes)
+    × (0 < p.0)
+    × Lacks 0 p.1.now
+    × (xs ≡ p.0 ∷ (p.1.now ++ (0 ∷ rest)))
+    × FieldList ps rest
+
+-- ---- First-occurrence lookup laws
+
+abbrev pub Skips : ℕ → Items → Type 0
+
+Skips _ [] = Unit {0}
+Skips k (p ∷ ps) =
+    (p.0 ≢ k) × Skips k ps
+
+pub skipped :
+    (k : ℕ) (xs : Items)
+    → Skips k xs
+    → first k xs ≡ None
+
+skipped _ [] _ = refl
+skipped k (_ ∷ xs) h =
+    grind only (h.0, skipped k xs h.1)
+
+pub first_wins :
+    (k : ℕ) (before after : Items)
+    (v : RefValue Bytes)
+    → Skips k before
+    → first k (before ++ ((k, v) ∷ after)) ≡ Some v
+
+first_wins k [] after v _ = grind_qf
+first_wins k (p ∷ ps) after v h =
+    grind only (h.0, first_wins k ps after v h.1)
+
+-- ---- Remaining fields and accumulated output
+
+abbrev Collected :
+    ℕ → Bytes → Items → Items → Type 0
+
+Collected fuel xs acc answer =
+    (tail : Items)
+    × (length tail < fuel)
+    × (answer ≡ acc ++ tail)
+    × FieldList tail xs
+    × (0 < length answer)
+
+abbrev Sound : ℕ → Continue → Type 0
+
+Sound fuel next =
+    (xs : Bytes) (acc answer : Items)
+    → next xs acc ≡ Ok answer
+    → Collected fuel xs acc answer
+
+-- A terminal code consumes exactly the singleton zero.
+-- The preceding fields must already be nonempty.
+
+terminal_sound :
+    (n pos : ℕ) (xs : Bytes) (acc answer : Items)
+    → finish pos xs acc ≡ Ok answer
+    → Collected (suc n) (0 ∷ xs) acc answer
+
+terminal_sound n pos [] acc answer e =
+    let same : acc ≡ answer =
+        grind only e in
+
+    let positive : 0 < length answer =
+        grind only (e, same) in
+
+    ([],
+     omega only,
+     sym same ∙ sym (append-nil acc),
+     refl,
+     positive)
+
+terminal_sound _ _ (_ ∷ _) _ _ e =
+    absurd (grind only e)
+
+-- ---- Adding a nonzero field
+
+advance_sound :
+    (n code pos : ℕ) (next : Continue)
+    → Sound n next
+    → (xs : Bytes) (acc answer : Items)
+    → 0 < code
+    → (split : Option (Bytes × Bytes))
+    → Cut xs split
+    → advance next code pos acc split ≡ Ok answer
+    → Collected (suc n) (code ∷ xs) acc answer
+
+advance_sound _ _ _ _ _ _ _ _ _ None _ e =
+    absurd (cc only e)
+
+advance_sound n code pos next ih xs acc answer positive
+    (Some p) shape e =
+    let item = entry code p.0 in
+    let tail = ih p.1 (acc ++ [ item ]) answer e in
+
+    (item ∷ tail.0,
+     omega only tail.1,
+     tail.2 ∙ append_assoc acc [ item ] tail.0,
+     (p.1,
+      positive,
+      shape.1,
+      ap (λ bs. code ∷ bs) shape.0,
+      tail.3),
+     tail.4)
+
+-- A successful nonterminal step cannot have exhausted its budget.
+
+proceed :
+    (empty : Bool) (pos : ℕ)
+    (candidate : Answer) (answer : Items)
+    → cond empty (Err (TooManyFields pos)) candidate ≡ Ok answer
+    → candidate ≡ Ok answer
+
+proceed true _ _ _ e = absurd (cc only e)
+proceed false _ _ _ e = e
+
+run_sound :
+    (fuel total : ℕ) (xs : Bytes) (acc answer : Items)
+    → run fuel total xs acc ≡ Ok answer
+    → Collected fuel xs acc answer
+
+run_sound zero _ _ _ _ e =
+    absurd (cc only e)
+
+run_sound (suc n) total [] _ _ e =
+    absurd (cc only e)
+
+run_sound (suc n) total (zero ∷ xs) acc answer e =
+    terminal_sound n (total - length (zero ∷ xs))
+        xs acc answer e
+
+run_sound (suc n) total (suc k ∷ xs) acc answer e =
+    let code = suc k in
+    let pos = total - length (code ∷ xs) in
+
+    let next : Continue =
+        λ ys more. run n total ys more in
+
+    let candidate = advance next code pos acc (cut xs) in
+
+    let accepted : candidate ≡ Ok answer =
+        proceed (Rattle.pg_wire.specs.Row.stopped n)
+            pos candidate answer e in
+
+    advance_sound n code pos next
+        (λ ys more result ok.
+            run_sound n total ys more result ok)
+        xs acc answer (omega only)
+        (cut xs) (cut_sound xs) accepted
+
+-- ---- Public soundness
+
+pub decode_sound :
+    (limit : ℕ) (xs : Bytes) (items : Items)
+    → decode limit xs ≡ Ok items
+    → (length xs ≤ 1048576)
+      × (0 < length items)
+      × (length items ≤ limit)
+      × FieldList items xs
+
+decode_sound limit xs items e =
+    let ok : walk limit (length xs) xs [] ≡ Ok items =
+        grind only e in
+
+    let parts =
+        run_sound (suc limit) (length xs) xs [] items ok in
+
+    let same : items ≡ parts.0 = parts.2 in
+
+    let count : length items ≡ length parts.0 =
+        ap (λ (ps : Items). length ps) same in
+
+    (grind only e,
+     parts.4,
+     omega only (count, parts.1),
+     subst (λ ps. FieldList ps xs) (sym same) parts.3)

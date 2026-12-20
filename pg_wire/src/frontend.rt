@@ -1,0 +1,339 @@
+//! PostgreSQL protocol 3.0 extended-query frontend encoders.
+//!
+//! Every successful encoder appends exactly one tagged message.
+//! Every refusal preserves the original output vector contents.
+//!
+//! Declared lengths include the four length bytes and exclude
+//! the tag and the pre-existing output prefix.
+//!
+//! The caller supplies strings in the negotiated client encoding
+//! and remains responsible for the aggregate output budget.
+
+use crate::{FrontendError, MAX_MESSAGE, ObjectKind};
+use crate::cstring;
+
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
+
+ghost {
+    from Rattle.pg_wire.specs.Frontend use
+        Writes, ParseWrites, nul, bounded, oid_block,
+        selector, object_plan, describe_plan, close_plan,
+        execute_plan, fixed_plan, sync_plan, terminate_plan
+};
+
+// ---- Common preflight
+
+#[total]
+fn room(n: u128, cap: usize) -> bool
+    ensures {
+        result ≡ specs.fits cap n
+    }
+{
+    n <= cap as u128 && n <= MAX_MESSAGE as u128
+}
+
+/// The shared CString reader identifies the first delimiter.
+/// Its prefix length is the zero-based refusal offset.
+#[total]
+fn first_nul(bytes: &[u8]) -> Option<usize>
+    ensures {
+        result ≡ nul bytes.now
+    }
+{
+    match cstring::cut(bytes) {
+        Some((prefix, _)) => Some(prefix.len()),
+        None => None,
+    }
+}
+
+// ---- Exact byte writers
+
+/// Append all four bytes of a u32 in network order.
+///
+/// The range clause also supplies the OID loop with the
+/// arithmetic fact needed by its independent grammar.
+#[total]
+fn write_word(n: u32, out: &mut Vec<u8>)
+    ensures {
+        (out.new ≡ out.old ++ big_endian 4 n)
+        × (n < 4294967296)
+    }
+{
+    let bytes = n.to_be_bytes();
+    out.extend_from_bytes(&bytes);
+}
+
+#[total]
+fn write_header(tag: u8, n: u32, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ (tag ∷ big_endian 4 n)
+    }
+{
+    out.push(tag);
+    write_word(n, out);
+}
+
+/// Append a String and its terminator.
+///
+/// The enclosing public encoder performs the NUL check before
+/// beginning emission.
+#[total]
+fn write_string(value: &[u8], out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ (value.now ++ [ 0 ])
+    }
+{
+    out.extend_from_bytes(value);
+    out.push(0);
+}
+
+/// Append the type count and all OIDs in input order.
+///
+/// The only private precondition protects the narrowing count
+/// conversion. Every OID is already represented by a u32.
+#[total]
+fn write_oids(
+    oids: &[u32],
+    out: &mut Vec<u8>,
+)
+    requires {
+        length oids.now ≤ 65535
+    }
+    ensures {
+        (out.new ≡ out.old ++ oid_block oids.now)
+        × (bounded oids.now ≡ true)
+    }
+{
+    let count = (oids.len() as u16).to_be_bytes();
+    out.extend_from_bytes(&count);
+
+    for &oid in oids {
+        write_word(oid, out);
+    }
+}
+
+// ---- Parse
+
+/// Append a Parse message.
+///
+/// An empty statement name selects the unnamed prepared statement.
+/// The OID count is the number of parameter types prespecified
+/// by the caller. It need not equal the SQL placeholder count.
+///
+/// A zero OID leaves that parameter's type unspecified.
+///
+/// Refusal priority is type count, declared size, statement NUL,
+/// then SQL NUL. The count bound is inclusive.
+#[total]
+pub fn parse(
+    statement: &[u8],
+    sql: &[u8],
+    oids: &[u32],
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        ParseWrites cap statement.now sql.now oids.now
+            out.old out.new result
+    }
+{
+    if oids.len() > 65535 {
+        return Err(FrontendError::TypeCount);
+    }
+
+    let n = 8u128
+        + statement.len() as u128
+        + sql.len() as u128
+        + 4u128 * (oids.len() as u128);
+
+    if !room(n, cap) {
+        return Err(FrontendError::MessageTooLarge);
+    }
+
+    if let Some(i) = first_nul(statement) {
+        return Err(FrontendError::NameNul(i));
+    }
+
+    if let Some(i) = first_nul(sql) {
+        return Err(FrontendError::SqlNul(i));
+    }
+
+    write_header(b'P', n as u32, out);
+    write_string(statement, out);
+    write_string(sql, out);
+    write_oids(oids, out);
+
+    Ok(())
+}
+
+// ---- Describe and Close
+
+#[total]
+fn kind_byte(kind: ObjectKind) -> u8
+    ensures {
+        result ≡ selector kind
+    }
+{
+    match kind {
+        ObjectKind::Statement => b'S',
+        ObjectKind::Portal => b'P',
+    }
+}
+
+/// Append the common selector and String layout.
+/// Only the public wrappers choose the message tag.
+#[total]
+fn write_object(
+    tag: u8,
+    kind: ObjectKind,
+    name: &[u8],
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (object_plan tag cap kind name.now)
+            out.old out.new result
+    }
+{
+    let n = 6u128 + name.len() as u128;
+
+    if !room(n, cap) {
+        return Err(FrontendError::MessageTooLarge);
+    }
+
+    if let Some(i) = first_nul(name) {
+        return Err(FrontendError::NameNul(i));
+    }
+
+    write_header(tag, n as u32, out);
+    out.push(kind_byte(kind));
+    write_string(name, out);
+
+    Ok(())
+}
+
+/// Append Describe for a statement or portal.
+/// An empty name selects the unnamed object of that kind.
+#[total]
+pub fn describe(
+    kind: ObjectKind,
+    name: &[u8],
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (describe_plan cap kind name.now)
+            out.old out.new result
+    }
+{
+    write_object(b'D', kind, name, cap, out)
+}
+
+/// Append Close for a statement or portal.
+/// An empty name selects the unnamed object of that kind.
+#[total]
+pub fn close(
+    kind: ObjectKind,
+    name: &[u8],
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (close_plan cap kind name.now)
+            out.old out.new result
+    }
+{
+    write_object(b'C', kind, name, cap, out)
+}
+
+// ---- Execute
+
+/// Append Execute for a portal.
+///
+/// An empty portal name selects the unnamed portal.
+///
+/// A row limit of zero requests all rows. Values from 1 through
+/// 2147483647 request a bounded number of rows. Larger u32
+/// values are refused before emission.
+///
+/// Row-limit refusal precedes size and portal-name refusal.
+#[total]
+pub fn execute(
+    portal: &[u8],
+    max_rows: u32,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (execute_plan cap portal.now max_rows)
+            out.old out.new result
+    }
+{
+    if max_rows >= 2147483648 {
+        return Err(FrontendError::InvalidRowLimit);
+    }
+
+    let n = 9u128 + portal.len() as u128;
+
+    if !room(n, cap) {
+        return Err(FrontendError::MessageTooLarge);
+    }
+
+    if let Some(i) = first_nul(portal) {
+        return Err(FrontendError::NameNul(i));
+    }
+
+    write_header(b'E', n as u32, out);
+    write_string(portal, out);
+    write_word(max_rows, out);
+
+    Ok(())
+}
+
+// ---- Sync and Terminate
+
+#[total]
+fn write_fixed(
+    tag: u8,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (fixed_plan tag cap)
+            out.old out.new result
+    }
+{
+    if !room(4, cap) {
+        return Err(FrontendError::MessageTooLarge);
+    }
+
+    write_header(tag, 4, out);
+
+    Ok(())
+}
+
+/// Append Sync, with an empty body and declared length four.
+#[total]
+pub fn sync(
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (sync_plan cap) out.old out.new result
+    }
+{
+    write_fixed(b'S', cap, out)
+}
+
+/// Append Terminate, with an empty body and declared length four.
+#[total]
+pub fn terminate(
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FrontendError>
+    ensures {
+        Writes (terminate_plan cap) out.old out.new result
+    }
+{
+    write_fixed(b'X', cap, out)
+}

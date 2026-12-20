@@ -1,0 +1,214 @@
+//! Canonical scalar fixtures from tests/vectors.py.
+//!
+//! Each successful integer reading is also checked through the
+//! corresponding typed parameter and its declared PostgreSQL OID.
+
+use crate::{Parameter, PgType};
+use crate::{parameters, views, integer_text, bool_text};
+use crate::{read_i16, read_i32, read_i64, read_bool};
+
+fn single(
+    p: Parameter<'_>,
+    oid: u32,
+    expected: Option<&[u8]>,
+) {
+    let Some((ids, storage)) = parameters(&[p]) else {
+        panic!();
+    };
+
+    let values = views(storage.as_slice());
+
+    assert!(ids.len() == 1);
+    assert!(values.len() == 1);
+
+    let numbers = ids.as_slice();
+    let fields = values.as_slice();
+
+    assert!(numbers.len() == 1);
+    assert!(fields.len() == 1);
+    assert!(numbers[0] == oid);
+    assert!(fields[0] == expected);
+}
+
+fn integer(
+    raw: &[u8],
+    small: Option<i16>,
+    medium: Option<i32>,
+    large: Option<i64>,
+) {
+    assert!(read_i16(raw) == small);
+    assert!(read_i32(raw) == medium);
+    assert!(read_i64(raw) == large);
+
+    if let Some(n) = small {
+        single(Parameter::Int2(n), 21, Some(raw));
+    }
+
+    if let Some(n) = medium {
+        single(Parameter::Int4(n), 23, Some(raw));
+    }
+
+    if let Some(n) = large {
+        let shown = integer_text(n);
+        assert!(shown.as_bytes() == raw);
+        single(Parameter::Int8(n), 20, Some(raw));
+    }
+}
+
+fn boolean(raw: &[u8], expected: Option<bool>) {
+    assert!(read_bool(raw) == expected);
+
+    if let Some(b) = expected {
+        assert!(bool_text(b) == raw);
+        single(Parameter::Bool(b), 16, Some(raw));
+    }
+}
+
+fn count(n: usize, valid: bool) {
+    assert!(n <= 65536);
+
+    let mut input = Vec::new();
+    input.extend_with_copies(Parameter::Null(PgType::Integer), n);
+
+    match parameters(input.as_slice()) {
+        None => assert!(!valid),
+        Some((ids, storage)) => {
+            assert!(valid);
+            assert!(ids.len() == n);
+            assert!(storage.len() == n);
+
+            let values = views(storage.as_slice());
+            assert!(values.len() == n);
+
+            let numbers = ids.as_slice();
+            let fields = values.as_slice();
+
+            if n > 0 {
+                assert!(numbers.len() == n);
+                assert!(fields.len() == n);
+                assert!(numbers[0] == 23);
+                assert!(numbers[n - 1] == 23);
+                assert!(fields[0].is_none());
+                assert!(fields[n - 1].is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_catalog() {
+    // BEGIN VECTORS
+    integer(b"0", Some(0), Some(0), Some(0));
+    integer(b"1", Some(1), Some(1), Some(1));
+    integer(b"-1", Some(-1), Some(-1), Some(-1));
+    integer(b"10", Some(10), Some(10), Some(10));
+    integer(b"-100", Some(-100), Some(-100), Some(-100));
+    integer(b"9007199254740993", None, None, Some(9007199254740993));
+    integer(b"-32769", None, Some(-32769), Some(-32769));
+    integer(b"-32768", Some(i16::MIN), Some(-32768), Some(-32768));
+    integer(b"32767", Some(32767), Some(32767), Some(32767));
+    integer(b"32768", None, Some(32768), Some(32768));
+    integer(b"-2147483649", None, None, Some(-2147483649));
+    integer(b"-2147483648", None, Some(i32::MIN), Some(-2147483648));
+    integer(b"2147483647", None, Some(2147483647), Some(2147483647));
+    integer(b"2147483648", None, None, Some(2147483648));
+    integer(b"-9223372036854775809", None, None, None);
+    integer(b"-9223372036854775808", None, None, Some(i64::MIN));
+    integer(b"9223372036854775807", None, None, Some(9223372036854775807));
+    integer(b"9223372036854775808", None, None, None);
+    integer(b"", None, None, None);
+    integer(b"+", None, None, None);
+    integer(b"-", None, None, None);
+    integer(b"+1", None, None, None);
+    integer(b"00", None, None, None);
+    integer(b"01", None, None, None);
+    integer(b"-0", None, None, None);
+    integer(b"-01", None, None, None);
+    integer(b" 1", None, None, None);
+    integer(b"1 ", None, None, None);
+    integer(b"\x091", None, None, None);
+    integer(b"1\x0a", None, None, None);
+    integer(b"1.0", None, None, None);
+    integer(b"1e2", None, None, None);
+    integer(b"1_0", None, None, None);
+    integer(b"1\x00", None, None, None);
+    integer(b"\xff", None, None, None);
+    integer(b"--1", None, None, None);
+    integer(b"18446744073709551616", None, None, None);
+    boolean(b"t", Some(true));
+    boolean(b"f", Some(false));
+    boolean(b"", None);
+    boolean(b"T", None);
+    boolean(b"F", None);
+    boolean(b"true", None);
+    boolean(b"false", None);
+    boolean(b"1", None);
+    boolean(b"0", None);
+    boolean(b"t ", None);
+    boolean(b" f", None);
+    boolean(b"f\x00", None);
+    boolean(b"\xff", None);
+    count(0, true);
+    count(65535, true);
+    count(65536, false);
+    // END VECTORS
+}
+
+#[test]
+fn typed_null_and_text() {
+    single(Parameter::Null(PgType::Smallint), 21, None);
+    single(Parameter::Null(PgType::Integer), 23, None);
+    single(Parameter::Null(PgType::Bigint), 20, None);
+    single(Parameter::Null(PgType::Boolean), 16, None);
+    single(Parameter::Null(PgType::TextType), 25, None);
+
+    single(Parameter::Text(""), 25, Some(b""));
+    single(Parameter::Text("hello"), 25, Some(b"hello"));
+    single(Parameter::Text("é"), 25, Some(b"\xc3\xa9"));
+
+    assert!(parameters(&[Parameter::Text("\x00")]).is_none());
+
+    let bad = [
+        Parameter::Int2(7),
+        Parameter::Text("a\x00b"),
+        Parameter::Bool(true),
+    ];
+
+    assert!(parameters(&bad).is_none());
+}
+
+#[test]
+fn typed_order() {
+    let input = [
+        Parameter::Int2(-7),
+        Parameter::Text(""),
+        Parameter::Null(PgType::TextType),
+        Parameter::Bool(false),
+        Parameter::Int8(i64::MIN),
+        Parameter::Int4(42),
+        Parameter::Text("é"),
+        Parameter::Null(PgType::Integer),
+    ];
+
+    let Some((ids, storage)) = parameters(&input) else {
+        panic!();
+    };
+
+    let values = views(storage.as_slice());
+
+    let expected_ids: &[u32] = &[21, 25, 25, 16, 20, 23, 25, 23];
+
+    let expected: &[Option<&[u8]>] = &[
+        Some(b"-7"),
+        Some(b""),
+        None,
+        Some(b"f"),
+        Some(b"-9223372036854775808"),
+        Some(b"42"),
+        Some(b"\xc3\xa9"),
+        None,
+    ];
+
+    assert!(ids.as_slice() == expected_ids);
+    assert!(values.as_slice() == expected);
+}

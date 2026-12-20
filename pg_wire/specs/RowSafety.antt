@@ -1,0 +1,513 @@
+-- Round trips and independent grammar soundness for DataRow.
+--
+-- The two public directions are:
+--
+-- round_trip:
+--   Every successful nullable-block measurement admits decoding
+--   of the corresponding block, recovering the original values.
+--
+-- decode_sound:
+--   Every successful decoding reconstructs the original bytes,
+--   satisfies the caller's column bound and the protocol bound,
+--   has an exact successful measurement, and inhabits the
+--   existing independent ValueBlock grammar.
+--
+-- No field or count grammar is introduced here.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use
+    Bytes, Param, payload, fields, measured
+
+from Rattle.pg_wire.specs.Bind use
+    field, encoded, block
+
+from Rattle.pg_wire.specs.BindSafety use
+    ValueBlock, block_size, block_safe
+
+from Rattle.pg_wire.specs.Safety use
+    be16_again, be32_again
+
+from Rattle.pg_wire.specs.Row use
+    Answer, Piece, Continue,
+    borrowed, null_code, word, full, header_equal,
+    interpret, unpack, piece, advance, walk, checks, decode
+
+from Rattle.pg_wire.types use
+    RowError, ShortLength, NegativeLength, ShortValue
+
+from RattleGenerated.Prelude use
+    Bool, List, [], None, Some, Ok, Err,
+    cond, drop, eqb, false, leb, length, ltb,
+    refl, take, true, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+
+from native.Bool use leb-eq-true_iff
+
+from native.List use
+    length-append, length-take_of_le,
+    take-append-drop, take_left, drop_left
+
+from std.Bool use and-eq-true_iff
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The NULL representation
+
+-- This connects the literal NULL bytes in the serializer
+-- to the numeric sentinel used by the decoder.
+--
+-- Neither the implementation nor the decoder specification
+-- supplies the left side.
+
+marker : field None ≡ big_endian 4 null_code
+marker = refl
+
+-- ---- Reading the words that were written
+
+full_written :
+    (k : ℕ) (xs : Bytes) (n : ℕ)
+    → k ≤ length xs
+    → take k xs ≡ big_endian k n
+    → word k xs ≡ n
+    → full k xs ≡ true
+
+full_written k xs n fits h code =
+    let first = take k xs in
+    let rebuilt = big_endian k (word k xs) in
+    let exact : rebuilt ≡ first =
+        ap (big_endian k) code ∙ sym h in
+
+    (and-eq-true_iff
+        (leb k (length xs))
+        (text_eq first rebuilt)).1
+        ((leb-eq-true_iff k (length xs)).1 fits,
+         header_equal first rebuilt exact)
+
+piece_word :
+    (pos n : ℕ) (ys : Bytes)
+    → n < 4294967296
+    → piece pos (big_endian 4 n ++ ys)
+        ≡ unpack pos n ys
+
+piece_word pos n ys bound =
+    let xs = big_endian 4 n ++ ys in
+    let code : word 4 xs ≡ n =
+        be32_again n bound in
+    let good : full 4 xs ≡ true =
+        full_written 4 xs n (omega only) refl code in
+
+    ap (λ b.
+        cond b
+            (unpack pos (word 4 xs) ys)
+            (Err (ShortLength pos)))
+        good
+    ∙ ap (λ k. unpack pos k ys) code
+
+-- ---- Reading one serialized value
+
+-- In the NULL case there is no payload.
+--
+-- In the present case the split is exactly at length b.now.
+-- This includes the case length b.now = 0.
+
+piece_encoded :
+    (p : Param) (ps : List Param) (pos : ℕ)
+    → payload p ≤ 1048576
+    → piece pos (encoded (p ∷ ps))
+        ≡ Ok (p, encoded ps)
+
+piece_encoded None ps pos _ =
+    ap (λ h. piece pos (h ++ encoded ps)) marker
+    ∙ piece_word pos null_code (encoded ps) (omega only)
+
+piece_encoded (Some b) ps pos bound =
+    let n = length b.now in
+    let tail = encoded ps in
+    let ys = b.now ++ tail in
+
+    let live : eqb n null_code ≡ false =
+        grind only bound in
+
+    let keep : borrowed (take n ys) ≡ Some b =
+        ap borrowed (take_left b.now tail) in
+
+    let hit : interpret false pos n ys ≡ Ok (Some b, tail) =
+        grind only (
+            bound,
+            length-append b.now tail,
+            keep,
+            drop_left b.now tail) in
+
+    piece_word pos n ys (omega only bound)
+    ∙ ap (λ flag. interpret flag pos n ys) live
+    ∙ hit
+
+-- ---- Reading a serialized sequence
+
+-- Generalize over the accumulator. Otherwise the induction
+-- hypothesis does not apply after emitting the first value.
+
+abbrev done : List Param → Answer
+done ps = Ok ps
+
+walk_encoded :
+    (ps : List Param) (total : ℕ) (acc : List Param)
+    → fields ps ≤ 1048576
+    → walk (length ps) total (encoded ps) acc
+        ≡ Ok (acc ++ ps)
+
+walk_encoded [] total acc _ =
+    ap done (sym (append-nil acc))
+
+walk_encoded (p ∷ ps) total acc bound =
+    let pos = total - length (encoded (p ∷ ps)) in
+
+    let next : Continue =
+        λ ys more. walk (length ps) total ys more in
+
+    ap (advance next acc)
+        (piece_encoded p ps pos (omega only bound))
+    ∙ walk_encoded ps total (acc ++ [ p ])
+        (omega only bound)
+    ∙ ap done (append_assoc acc [ p ] ps)
+
+-- ---- Reading the count and passing the initial checks
+
+checks_pass :
+    (a b c : Bool) (ans : Answer)
+    → a ≡ true
+    → b ≡ true
+    → c ≡ true
+    → checks a b c ans ≡ ans
+
+checks_pass a b c ans s h l =
+    ap (λ flag. checks flag b c ans) s
+    ∙ ap (λ flag. checks true flag c ans) h
+    ∙ ap (λ flag. checks true true flag ans) l
+
+-- The caller can choose any column budget that admits ps.
+-- This theorem does not require the enclosing Bind to fit.
+
+pub decode_block :
+    (limit : ℕ) (ps : List Param)
+    → length ps ≤ limit
+    → length ps ≤ 65535
+    → 2 + fields ps ≤ 1048576
+    → decode limit (block ps) ≡ Ok ps
+
+decode_block limit ps caller count bound =
+    let xs = block ps in
+    let n = word 2 xs in
+
+    let code : n ≡ length ps =
+        be16_again (length ps) (omega only count) in
+
+    let ok : full 2 xs ≡ true =
+        full_written 2 xs (length ps)
+            (omega only (block_size ps))
+            refl
+            code in
+
+    let small : leb (length xs) 1048576 ≡ true =
+        grind only (bound, block_size ps) in
+
+    let allowed : (leb n 65535 && leb n limit) ≡ true =
+        grind only (code, count, caller) in
+
+    checks_pass
+        (leb (length xs) 1048576)
+        (full 2 xs)
+        (leb n 65535 && leb n limit)
+        (walk n (length xs) (drop 2 xs) [])
+        small ok allowed
+    ∙ ap (λ k. walk k (length xs) (drop 2 xs) []) code
+    ∙ walk_encoded ps (length xs) [] (omega only bound)
+
+-- ---- Public forward round trip
+
+-- The only hypothesis is the existing successful measurement.
+-- In particular there is no additional per-value bound or
+-- separate validity hypothesis on the parameter list.
+
+pub round_trip :
+    (cap : ℕ) (ps : List Param) (n : ℕ)
+    → measured cap ps ≡ Some n
+    → decode 65535 (block ps) ≡ Ok ps
+
+round_trip cap ps n ok =
+    let count : length ps ≤ 65535 =
+        grind only ok in
+
+    let bound : 2 + fields ps ≤ 1048576 =
+        grind only ok in
+
+    decode_block 65535 ps count count bound
+
+-- ---- Successful field decoding reconstructs its input
+
+-- These lemmas run in the other direction. They start with
+-- arbitrary input bytes and a successful result.
+
+abbrev join : Param × Bytes → Bytes
+join q = field q.0 ++ q.1
+
+gate :
+    (b : Bool) (candidate : Piece)
+    (e : RowError) (q : Param × Bytes)
+    → cond b candidate (Err e) ≡ Ok q
+    → (b ≡ true) × (candidate ≡ Ok q)
+
+gate true _ _ _ ok = (refl, ok)
+gate false _ _ _ ok = absurd (cc only ok)
+
+interpreted :
+    (flag : Bool) (pos n : ℕ)
+    (ys : Bytes) (q : Param × Bytes)
+    → eqb n null_code ≡ flag
+    → interpret flag pos n ys ≡ Ok q
+    → big_endian 4 n ++ ys ≡ join q
+
+interpreted true pos n ys q test ok =
+    let e : n ≡ null_code =
+        grind only test in
+
+    let pair : Param × Bytes = (None, ys) in
+
+    let same : pair ≡ q =
+        cc only ok in
+
+    ap (λ h. h ++ ys)
+        (ap (big_endian 4) e ∙ sym marker)
+    ∙ ap join same
+
+interpreted false pos n ys q _ ok =
+    let part : Param × Bytes =
+        (borrowed (take n ys), drop n ys) in
+
+    let inside : Piece =
+        cond (leb n (length ys))
+            (Ok part)
+            (Err (ShortValue pos)) in
+
+    let first =
+        gate (ltb n 2147483648)
+            inside (NegativeLength pos) q ok in
+
+    let second =
+        gate (leb n (length ys))
+            (Ok part) (ShortValue pos) q first.1 in
+
+    let fits : n ≤ length ys =
+        (leb-eq-true_iff n (length ys)).0 second.0 in
+
+    let same : part ≡ q =
+        cc only second.1 in
+
+    ap (λ z. big_endian 4 n ++ z)
+        (sym (take-append-drop n ys))
+    ∙ sym (append_assoc
+        (big_endian 4 n) (take n ys) (drop n ys))
+    ∙ ap (λ k. (big_endian 4 k ++ take n ys) ++ drop n ys)
+        (sym (length-take_of_le n ys fits))
+    ∙ ap join same
+
+canonical :
+    (k : ℕ) (xs : Bytes)
+    → full k xs ≡ true
+    → take k xs ≡ big_endian k (word k xs)
+
+canonical k xs ok =
+    let h = take k xs in
+    let rebuilt = big_endian k (word k xs) in
+    let both =
+        (and-eq-true_iff
+            (leb k (length xs))
+            (text_eq h rebuilt)).0 ok in
+
+    (text_eq-eq h rebuilt).0 both.1
+
+piece_split :
+    (pos : ℕ) (xs : Bytes) (q : Param × Bytes)
+    → piece pos xs ≡ Ok q
+    → xs ≡ join q
+
+piece_split pos xs q ok =
+    let n = word 4 xs in
+    let ys = drop 4 xs in
+
+    let passed =
+        gate (full 4 xs)
+            (unpack pos n ys)
+            (ShortLength pos)
+            q ok in
+
+    sym (take-append-drop 4 xs)
+    ∙ ap (λ h. h ++ ys) (canonical 4 xs passed.0)
+    ∙ interpreted (eqb n null_code) pos n ys q
+        refl passed.1
+
+-- ---- Successful sequence decoding reconstructs every field
+
+-- The witness is the sequence represented by the remaining
+-- bytes alone, excluding the already accumulated output.
+--
+-- It has exactly n elements and consumes the entire suffix.
+
+abbrev Collected :
+    ℕ → Bytes → List Param → List Param → Type 0
+
+Collected n xs acc ps =
+    (tail : List Param)
+    × (length tail ≡ n)
+    × (ps ≡ acc ++ tail)
+    × (xs ≡ encoded tail)
+
+abbrev Sound : ℕ → Continue → Type 0
+
+Sound n next =
+    (ys : Bytes) (more answer : List Param)
+    → next ys more ≡ Ok answer
+    → Collected n ys more answer
+
+advance_sound :
+    (n pos : ℕ) (next : Continue)
+    → Sound n next
+    → (xs : Bytes) (acc ps : List Param)
+    → (candidate : Piece)
+    → piece pos xs ≡ candidate
+    → advance next acc candidate ≡ Ok ps
+    → Collected (suc n) xs acc ps
+
+advance_sound _ _ _ _ _ _ _ (Err _) _ e =
+    absurd (cc only e)
+
+advance_sound n pos next ih xs acc ps (Ok q) parsed e =
+    let tail = ih q.1 (acc ++ [ q.0 ]) ps e in
+
+    (q.0 ∷ tail.0,
+     ap suc tail.1,
+     tail.2 ∙ append_assoc acc [ q.0 ] tail.0,
+     piece_split pos xs q parsed
+        ∙ ap (λ rest. field q.0 ++ rest) tail.3)
+
+walk_sound :
+    (n total : ℕ) (xs : Bytes)
+    (acc ps : List Param)
+    → walk n total xs acc ≡ Ok ps
+    → Collected n xs acc ps
+
+walk_sound zero total [] acc ps e =
+    let same : acc ≡ ps =
+        cc only e in
+
+    ([],
+     refl,
+     sym same ∙ sym (append-nil acc),
+     refl)
+
+walk_sound zero total (_ ∷ _) acc ps e =
+    absurd (grind only e)
+
+walk_sound (suc n) total xs acc ps e =
+    let pos = total - length xs in
+
+    advance_sound n pos
+        (λ ys more. walk n total ys more)
+        (λ ys more answer ok.
+            walk_sound n total ys more answer ok)
+        xs acc ps (piece pos xs) refl e
+
+-- ---- Successful initial checks
+
+checks_sound :
+    (a b c : Bool) (ans : Answer) (ps : List Param)
+    → checks a b c ans ≡ Ok ps
+    → (a ≡ true)
+      × (b ≡ true)
+      × (c ≡ true)
+      × (ans ≡ Ok ps)
+
+checks_sound false _ _ _ _ e =
+    absurd (cc only e)
+
+checks_sound true false _ _ _ e =
+    absurd (cc only e)
+
+checks_sound true true false _ _ e =
+    absurd (cc only e)
+
+checks_sound true true true ans ps e =
+    (refl, refl, refl, e)
+
+-- ---- Public converse and grammar soundness
+
+-- Reconstruct the original count and all remaining fields.
+-- Transport the existing independent grammar along that equality.
+--
+-- Thus the same ValueBlock describes successful Bind serialization
+-- and successful DataRow decoding.
+
+pub decode_sound :
+    (limit : ℕ) (xs : Bytes) (ps : List Param)
+    → decode limit xs ≡ Ok ps
+    → (length ps ≤ limit)
+      × (length ps ≤ 65535)
+      × (block ps ≡ xs)
+      × (measured 1048576 ps ≡ Some (length xs))
+      × ValueBlock ps xs
+
+decode_sound limit xs ps e =
+    let n = word 2 xs in
+    let ys = drop 2 xs in
+
+    let good =
+        checks_sound
+            (leb (length xs) 1048576)
+            (full 2 xs)
+            (leb n 65535 && leb n limit)
+            (walk n (length xs) ys [])
+            ps e in
+
+    let parts =
+        walk_sound n (length xs) ys [] ps good.3 in
+
+    let count : length ps ≡ n =
+        ap (λ (qs : List Param). length qs) parts.2
+        ∙ parts.1 in
+
+    let rest : encoded ps ≡ ys =
+        ap encoded parts.2 ∙ sym parts.3 in
+
+    let same : block ps ≡ xs =
+        ap (λ i. big_endian 2 i ++ encoded ps) count
+        ∙ ap (λ z. big_endian 2 n ++ z) rest
+        ∙ ap (λ h. h ++ ys) (sym (canonical 2 xs good.1))
+        ∙ take-append-drop 2 xs in
+
+    let exact : 2 + fields ps ≡ length xs =
+        sym (block_size ps)
+        ∙ ap (λ (bs : Bytes). length bs) same in
+
+    let bounded : length ps ≤ 65535 =
+        grind only (good.2, count) in
+
+    let small : length xs ≤ 1048576 =
+        (leb-eq-true_iff (length xs) 1048576).0 good.0 in
+
+    let size : measured 1048576 ps ≡ Some (length xs) =
+        grind only (bounded, exact, small) in
+
+    let grammar : ValueBlock ps (block ps) =
+        block_safe ps bounded (omega only (exact, small)) in
+
+    (grind only (good.2, count),
+     bounded,
+     same,
+     size,
+     subst (ValueBlock ps) same grammar)

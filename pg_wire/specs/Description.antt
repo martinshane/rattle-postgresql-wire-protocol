@@ -1,0 +1,131 @@
+-- Executable RowDescription body decoder.
+--
+-- Each name is followed by eighteen fixed bytes.
+-- The attribute, type size and type modifier are signed.
+-- Table and type OIDs retain their unsigned bit patterns.
+--
+-- The independent sequential grammar is in DescriptionSafety.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes
+from Rattle.pg_wire.specs.CString use cut
+from Rattle.pg_wire.specs.Row use word, full, stopped
+
+from Rattle.pg_wire.types use
+    Column, BackendError, BodyTooLarge, MissingCount,
+    TooManyFields, Unterminated, ShortMetadata,
+    BadFormat, ExtraBytes
+
+from RattleGenerated.Prelude use
+    List, [], Option, None, Some, Result, Ok, Err,
+    cond, drop, eqb, leb, length, ℕ,
+    ◌&&◌, ◌-◌, ◌++◌, ◌∷◌
+
+from Rattle.core.specs.Numbers.Int use signed
+from RattleOwnership.References use RefValue
+
+abbrev pub Answer : Type 0
+Answer = Result (List Column) BackendError
+
+abbrev pub Piece : Type 0
+Piece = Result (Column × Bytes) BackendError
+
+-- ---- Fixed metadata layout
+
+abbrev pub column : Bytes → Bytes → Column
+
+column label xs =
+    let name_ref : RefValue Bytes = record { now = label } in
+    record {
+      name = name_ref;
+      table_oid = word 4 xs;
+      attribute = signed 16 (word 2 (drop 4 xs));
+      type_oid = word 4 (drop 6 xs);
+      type_size = signed 16 (word 2 (drop 10 xs));
+      modifier = signed 32 (word 4 (drop 12 xs));
+      format = word 2 (drop 16 xs);
+    }
+
+-- ---- One complete field
+
+abbrev pub metadata :
+    ℕ → Bytes → Bytes → Piece
+
+metadata total label xs =
+    let c = column label xs in
+    cond (leb 18 (length xs))
+        (cond (leb c.format 1)
+            (Ok (c, drop 18 xs))
+            (Err (BadFormat (total - (length xs - 16)))))
+        (Err (ShortMetadata (total - length xs)))
+
+abbrev pub after_name :
+    ℕ → Bytes → Option (Bytes × Bytes) → Piece
+
+after_name total xs None =
+    Err (Unterminated (total - length xs))
+
+after_name total _ (Some p) =
+    metadata total p.0 p.1
+
+abbrev pub piece : ℕ → Bytes → Piece
+
+piece total xs =
+    after_name total xs (cut xs)
+
+-- ---- Exact exhaustion and remaining column count
+
+abbrev pub finish :
+    ℕ → Bytes → List Column → Answer
+
+finish total xs acc =
+    cond (eqb (length xs) 0)
+        (Ok acc)
+        (Err (ExtraBytes (total - length xs)))
+
+abbrev pub Continue : Type 0
+Continue = Bytes → List Column → Answer
+
+abbrev pub advance :
+    Continue → List Column → Piece → Answer
+
+advance _ _ (Err e) = Err e
+advance next acc (Ok p) =
+    next p.1 (acc ++ [ p.0 ])
+
+abbrev pub run :
+    ℕ → ℕ → Bytes → List Column → Answer
+
+run zero total xs acc =
+    finish total xs acc
+
+run (suc n) total xs acc =
+    cond (stopped n)
+        (finish total xs acc)
+        (advance
+            (λ ys more. run n total ys more)
+            acc
+            (piece total xs))
+
+abbrev pub walk :
+    ℕ → ℕ → Bytes → List Column → Answer
+
+walk n total xs acc =
+    run (suc n) total xs acc
+
+-- ---- Count word, caller budget and library ceiling
+
+abbrev pub decode :
+    ℕ → Bytes → Answer
+
+decode limit xs =
+    let n = word 2 xs in
+
+    cond (leb (length xs) 1048576)
+        (cond (full 2 xs)
+            (cond (leb n 65535 && leb n limit)
+                (walk n (length xs) (drop 2 xs) [])
+                (Err (TooManyFields 0)))
+            (Err (MissingCount 0)))
+        (Err (BodyTooLarge 1048576))

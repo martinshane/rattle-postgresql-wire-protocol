@@ -1,0 +1,47 @@
+//! Shared borrowed PostgreSQL String reader.
+//!
+//! Adapted from the first-delimiter reader in
+//! martinshane/rattle-https-tls response/src/scan.rt.
+
+use core::slice::words::find_byte;
+ghost { from Rattle.pg_wire.specs.CString use cut as scan_nul };
+
+#[total]
+fn split_around(
+    bytes: &[u8],
+    index: usize,
+) -> (&[u8], &[u8])
+    requires {
+        index < length bytes.now
+    }
+    ensures before {
+        result.0.now ≡ take index bytes.now
+    }
+    ensures after {
+        result.1.now ≡ drop 1 (drop index bytes.now)
+    }
+    ensures shorter {
+        length result.1.now < length bytes.now
+    }
+{
+    let (before, rest) = bytes.split_at(index);
+    (before, rest.split_at(1).1)
+}
+
+/// Split at the first zero byte, consuming the delimiter.
+/// Return None if the supplied bytes contain no zero.
+#[total]
+pub(crate) fn cut(
+    bytes: &[u8],
+) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some it ↦
+              (scan_nul bytes.now ≡ Some (it.0.now, it.1.now))
+              × (length it.1.now < length bytes.now)
+          | None ↦ scan_nul bytes.now ≡ None
+        ]
+    }
+{
+    Some(split_around(bytes, find_byte(0, bytes)?))
+}

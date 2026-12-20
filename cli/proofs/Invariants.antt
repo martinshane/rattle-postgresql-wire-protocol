@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pg_cli.crate.given use
+    main-given,
+    report-hex-given
+
+from Rattle.pg_cli.specs use spelled
+
+from RattleGenerated.Prelude use
+    length, ◌++◌, ◌≡◌, ◌≤◌
+
+-- One extra byte distinguishes exact-cap EOF from excess input.
+-- Each successful read preserves the allocation's length.
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+
+main = record {
+  fill = λ now.
+      (now.filled ≤ length now.buffer)
+      × (length now.buffer ≡ 65537);
+}
+
+-- The already appended prefix and the expansion of all remaining
+-- bytes together equal the complete requested expansion.
+
+abbrev pub report-hex {𝓁} : report-hex-given {𝓁, _}
+
+report-hex = record {
+  loop-b = λ now.
+      now.out.old ++ spelled now.b-iterator
+        ≡ now.out-initial.old ++ spelled now.b-iterator-initial;
+}

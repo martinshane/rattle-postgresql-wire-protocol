@@ -1,0 +1,48 @@
+-- Bridge the upstream first-place contract to the executable
+-- PostgreSQL String specification.
+--
+-- Adapted from martinshane/rattle-https-tls
+-- response/proofs/Lib.antt and response/proofs/Scanning.antt.
+
+from RattleGenerated.Prelude use ThisTarget
+mod CString ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pg_wire.crate.needs use cstring-cut-needs
+
+from Rattle.pg_wire.specs.CString use
+    cut, absent, present
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+
+from Rattle.std.specs.System.Path.Lemmas use
+    around, lacks_all, lacks_before
+
+from RattleGenerated.Prelude use drop, take
+
+from std.Path use ap, ◌∙◌
+
+pub cstring-cut {𝓁} : cstring-cut-needs {𝓁}
+
+cstring-cut = record {
+  returns-in_err-find_byte = λ it.
+      absent it.args.bytes.now
+        (lacks_all 0 it.args.bytes.now
+          (rw it.in_err-find_byte.is at it.find_byte.ensures.value));
+
+  split_around-requires = λ it.
+      at_bound it.args.bytes.now _
+        (rw it.in_ok-find_byte.is at it.find_byte.ensures.value).1;
+
+  returns = λ it.
+      let (_, found, lacks) =
+            rw it.in_ok-find_byte.is at it.find_byte.ensures.value in
+      let bs = it.args.bytes.now in
+      let i = it.in_ok-find_byte.field-0 in
+      let decomposition = around bs i 0 found in
+      let hit = present (take i bs) (drop 1 (drop i bs))
+            (lacks_before 0 bs i lacks) in
+
+      (rw (it.split_around.ensures.before, it.split_around.ensures.after)
+          (ap cut decomposition ∙ hit),
+       it.split_around.ensures.shorter);
+}

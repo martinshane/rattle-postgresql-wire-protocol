@@ -1,0 +1,166 @@
+//! DataRow fixtures with independent expectations from tests/vectors.py.
+//!
+//! Successful cases compare the complete nullable column sequence.
+//! Where the enclosing Bind also fits, re-encode the values and
+//! compare the entire embedded value block with the original body.
+
+use crate::{MAX_MESSAGE, RowError, bind, data_row};
+
+fn val<'a>(bytes: &'a [u8]) -> Option<&'a [u8]> {
+    Some(bytes)
+}
+
+fn good<'a>(
+    body: &'a [u8],
+    limit: usize,
+    expected: &[Option<&'a [u8]>],
+) {
+    let actual = match data_row(body, limit) {
+        Ok(xs) => xs,
+        Err(_) => panic!(),
+    };
+
+    assert!(actual.as_slice() == expected);
+
+    // A Bind with empty names has ten declared bytes outside
+    // its value block. Its tag occupies one more byte.
+    if body.len() <= 1048566 {
+        let mut out = Vec::new();
+
+        match bind(b"", b"", actual.as_slice(), MAX_MESSAGE, &mut out) {
+            Ok(_) => {}
+            Err(_) => panic!(),
+        }
+
+        let wire = out.as_slice();
+
+        // Tag, length, two empty names, parameter format count.
+        assert!(wire.len() >= 9);
+        let tail = wire.split_at(9).1;
+
+        assert!(tail.len() >= body.len());
+        let (block, formats) = tail.split_at(body.len());
+
+        let zeros: &[u8] = b"\x00\x00";
+
+        assert!(block == body);
+        assert!(formats == zeros);
+    }
+}
+
+fn bad(
+    body: &[u8],
+    limit: usize,
+    expected: RowError,
+) {
+    let actual = match data_row(body, limit) {
+        Ok(_) => panic!(),
+        Err(e) => e,
+    };
+
+    match (actual, expected) {
+        (RowError::BodyLimit(a), RowError::BodyLimit(b)) => {
+            assert!(a == b);
+        }
+        (RowError::ShortCount(a), RowError::ShortCount(b)) => {
+            assert!(a == b);
+        }
+        (RowError::ColumnLimit(a), RowError::ColumnLimit(b)) => {
+            assert!(a == b);
+        }
+        (RowError::ShortLength(a), RowError::ShortLength(b)) => {
+            assert!(a == b);
+        }
+        (RowError::NegativeLength(a), RowError::NegativeLength(b)) => {
+            assert!(a == b);
+        }
+        (RowError::ShortValue(a), RowError::ShortValue(b)) => {
+            assert!(a == b);
+        }
+        (RowError::Trailing(a), RowError::Trailing(b)) => {
+            assert!(a == b);
+        }
+        _ => panic!(),
+    }
+}
+
+// The largest representable count, followed by exactly 65535
+// NULL length words. The independently generated count remains
+// a literal in the fixture.
+
+fn many(
+    head: &[u8],
+    limit: usize,
+    error: Option<RowError>,
+) {
+    let mut body = Vec::new();
+    body.extend_from_bytes(head);
+    body.extend_with_copies(255, 262140);
+
+    match error {
+        Some(e) => bad(body.as_slice(), limit, e),
+        None => {
+            let mut expected: Vec<Option<&[u8]>> = Vec::new();
+            expected.extend_with_copies(None, 65535);
+            good(body.as_slice(), limit, expected.as_slice());
+        }
+    }
+}
+
+// One column with a literal count and length word.
+// Generate its payload separately from the expected column.
+
+fn long_value(
+    head: &[u8],
+    n: usize,
+    error: Option<RowError>,
+) {
+    let mut body = Vec::new();
+    body.extend_from_bytes(head);
+    body.extend_with_copies(b'x', n);
+
+    match error {
+        Some(e) => bad(body.as_slice(), 1, e),
+        None => {
+            let mut expected = Vec::new();
+            expected.extend_with_copies(b'x', n);
+            good(body.as_slice(), 1, &[val(expected.as_slice())]);
+        }
+    }
+}
+
+#[test]
+fn row_catalog() {
+    // BEGIN VECTORS
+    bad(b"", 0, RowError::ShortCount(0));
+    bad(b"\x00", 1, RowError::ShortCount(0));
+    good(b"\x00\x00", 0, &[]);
+    bad(b"\x00\x00X", 0, RowError::Trailing(2));
+    good(b"\x00\x01\xff\xff\xff\xff", 1, &[None]);
+    good(b"\x00\x01\x00\x00\x00\x00", 1, &[val(b"")]);
+    good(b"\x00\x01\x00\x00\x00\x03a\x00b", 1, &[val(b"a\x00b")]);
+    good(b"\x00\x04\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x03a\x00b\x00\x00\x00\x01Z", 4, &[None, val(b""), val(b"a\x00b"), val(b"Z")]);
+    bad(b"\x00\x04\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x03a\x00b\x00\x00\x00\x01Z", 3, RowError::ColumnLimit(0));
+    good(b"\x00\x02\x00\x00\x00\x00\xff\xff\xff\xff", 65536, &[val(b""), None]);
+    bad(b"\x00\x01", 0, RowError::ColumnLimit(0));
+    bad(b"\x00\x01", 1, RowError::ShortLength(2));
+    bad(b"\x00\x01\xff\xff\xff", 1, RowError::ShortLength(2));
+    bad(b"\x00\x01\xff\xff\xff\xfe", 1, RowError::NegativeLength(2));
+    bad(b"\x00\x01\x80\x00\x00\x00", 1, RowError::NegativeLength(2));
+    bad(b"\x00\x01\x7f\xff\xff\xff", 1, RowError::ShortValue(2));
+    bad(b"\x00\x01\x00\x00\x00\x03a\x00", 1, RowError::ShortValue(2));
+    bad(b"\x00\x01\xff\xff\xff\xffX", 1, RowError::Trailing(6));
+    bad(b"\x00\x01\x00\x00\x00\x03a\x00b\x00\x00\x00\x00", 1, RowError::Trailing(9));
+    bad(b"\x00\x02\xff\xff\xff\xff", 2, RowError::ShortLength(6));
+    bad(b"\x00\x02\x00\x00\x00\x03a\x00b\x00", 2, RowError::ShortLength(9));
+    bad(b"\x00\x02\x00\x00\x00\x03a\x00b\xff\xff\xff\xfe", 2, RowError::NegativeLength(9));
+    bad(b"\x00\x02\x00\x00\x00\x03a\x00b\x00\x00\x00\x03a\x00", 2, RowError::ShortValue(9));
+    bad(b"\x00\x04\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x03a\x00b\x00\x00\x00\x01ZX", 4, RowError::Trailing(22));
+    bad(b"\xff\xff", 65535, RowError::ShortLength(2));
+    many(b"\xff\xff", 65534, Some(RowError::ColumnLimit(0)));
+    many(b"\xff\xff", 65535, None);
+    long_value(b"\x00\x01\x00\x00\x01\x00", 256, None);
+    long_value(b"\x00\x01\x00\x0f\xff\xfa", 1048570, None);
+    long_value(b"\x00\x01\x00\x0f\xff\xfb", 1048571, Some(RowError::BodyLimit(1048576)));
+    // END VECTORS
+}

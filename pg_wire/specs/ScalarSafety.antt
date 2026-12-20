@@ -1,0 +1,477 @@
+-- Independent decimal grammar, conversion soundness and inversion.
+--
+-- Numeral uses core's reading-side IsNumeral, including its
+-- independent left-to-right value_after calculation.
+--
+-- Leading additionally requires a nonzero first digit for
+-- every nonzero magnitude. Zero has exactly one spelling.
+--
+-- The implementation's use of FromStr is justified by
+-- agrees, using the library's proved reads_integer theorem.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes
+
+from Rattle.pg_wire.specs.Scalar use
+    hi, within, guess, accept, strict,
+    verified, on_utf8, narrow, int2, int4, int8,
+    truth, boolean
+
+from RattleGenerated.Prelude use
+    Bool, [], Option, None, Some, Result, Ok, Err,
+    cond, eqb, false, inl, ltb, refl, true,
+    ℕ, ℤ, pos,
+    ◌&&◌, ◌%◌, ◌/◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌, ◌≤ℤ◌
+
+from RattleIntegers.Integer use negative, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from RattleOwnership.References use RefValue
+
+from Rattle.core.specs.Numbers.Decimal use
+    AreDigits, IsNumeral, ParsesInteger,
+    digit, digits_within, of_integer, of_natural
+
+from Rattle.core.specs.Lemmas.Numbers.Decimal use
+    is_numeral, reads_integer
+
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+
+from Rattle.core.specs.Lemmas.Text.Utf8 use
+    encode_ascii, utf8_before, utf8_empty
+
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+
+from native.Bool use ltb-eq-true_iff, ltb-eq-false_iff
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Independent canonical grammar
+
+abbrev pub Leading : Bytes → Type 0
+
+Leading xs =
+    (b : ℕ)
+    × (rest : Bytes)
+    × (48 < b)
+    × (xs ≡ b ∷ rest)
+
+abbrev pub Numeral : ℤ → Bytes → Type 0
+
+Numeral (pos zero) xs =
+    xs ≡ [ 48 ]
+
+Numeral (pos (suc n)) xs =
+    IsNumeral xs (suc n)
+    × Leading xs
+
+Numeral (negsuc n) xs =
+    (ds : Bytes)
+    × (xs ≡ 45 ∷ ds)
+    × IsNumeral ds (suc n)
+    × Leading ds
+
+-- Prove that appending the last decimal digit preserves a
+-- nonzero initial digit, or establishes it for a single digit.
+
+leading_step :
+    (n : ℕ) (front : Bytes)
+    → 0 < n
+    → (10 ≤ n → Leading front)
+    → (small : Bool)
+    → ltb n 10 ≡ small
+    → Leading
+        (cond small [] front ++ [ digit (n % 10) ])
+
+leading_step n _ positive _ true e =
+    let small = (ltb-eq-true_iff n 10).0 e in
+    (digit (n % 10), [], omega only (positive, small), refl)
+
+leading_step n front _ earlier false e =
+    let large = (ltb-eq-false_iff n 10).0 e in
+    let (b, rest, high, same) = earlier large in
+
+    (b,
+     rest ++ [ digit (n % 10) ],
+     high,
+     ap (λ xs. xs ++ [ digit (n % 10) ]) same)
+
+leading :
+    (fuel n : ℕ)
+    → 0 < n
+    → Leading (digits_within fuel n)
+
+leading zero n positive =
+    (digit n, [], omega only positive, refl)
+
+leading (suc fuel) n positive =
+    leading_step n (digits_within fuel (n / 10))
+        positive
+        (λ large.
+            leading fuel (n / 10) (omega only large))
+        (ltb n 10)
+        refl
+
+-- The signs and zero case are specified without invoking
+-- the reader or its spelling comparison.
+
+pub written :
+    (x : ℤ)
+    → Numeral x (of_integer x)
+
+written (pos zero) = refl
+
+written (pos (suc n)) =
+    (is_numeral (suc n),
+     leading (suc n) (suc n) omega)
+
+written (negsuc n) =
+    (of_natural (suc n),
+     refl,
+     is_numeral (suc n),
+     leading (suc n) (suc n) omega)
+
+-- ---- The decimal candidate recovers a written value
+
+positive_guess :
+    (xs : Bytes) (n : ℕ)
+    → IsNumeral xs n
+    → guess xs ≡ pos n
+
+positive_guess [] _ h =
+    absurd (h.0 refl)
+
+positive_guess (b ∷ rest) n h =
+    let plain : eqb b 45 ≡ false =
+        grind only h.1.0.0 in
+
+    grind only (plain, h.2)
+
+pub guess_back :
+    (x : ℤ)
+    → guess (of_integer x) ≡ x
+
+guess_back (pos n) =
+    positive_guess (of_natural n) n (is_numeral n)
+
+guess_back (negsuc n) =
+    ap negative (is_numeral (suc n)).2
+
+-- ---- Successful acceptance is exact
+
+abbrev pub Canonical :
+    ℕ → Bytes → ℤ → Type 0
+
+Canonical m xs x =
+    (negsuc m ≤ℤ x)
+    × (x ≤ℤ pos m)
+    × (xs ≡ of_integer x)
+
+accept_sound :
+    (m : ℕ) (xs : Bytes) (x y : ℤ)
+    → accept m xs x ≡ Some y
+    → Canonical m xs y
+
+accept_sound m xs x y h =
+    let same : x ≡ y =
+        grind only h in
+
+    let exact : text_eq xs (of_integer y) ≡ true =
+        grind only (h, same) in
+
+    (grind only (integers, h, same),
+     grind only (integers, h, same),
+     (text_eq-eq xs (of_integer y)).0 exact)
+
+accept_complete :
+    (m : ℕ) (xs : Bytes) (x : ℤ)
+    → Canonical m xs x
+    → accept m xs x ≡ Some x
+
+accept_complete m xs x h =
+    let exact =
+        (text_eq-eq xs (of_integer x)).1 h.2 in
+
+    grind only (integers, h.0, h.1, exact)
+
+pub strict_sound :
+    (m : ℕ) (xs : Bytes) (x : ℤ)
+    → strict m xs ≡ Some x
+    → Canonical m xs x
+
+strict_sound m xs x h =
+    accept_sound m xs (guess xs) x h
+
+pub strict_complete :
+    (m : ℕ) (xs : Bytes) (x : ℤ)
+    → Canonical m xs x
+    → strict m xs ≡ Some x
+
+strict_complete m xs x h =
+    let same : guess xs ≡ x =
+        ap guess h.2 ∙ guess_back x in
+
+    ap (accept m xs) same
+    ∙ accept_complete m xs x h
+
+-- The complete reader/writer identity has both signed bounds.
+-- The negative endpoint is -(m + 1).
+
+pub round_trip :
+    (m : ℕ) (x : ℤ)
+    → negsuc m ≤ℤ x
+    → x ≤ℤ pos m
+    → strict m (of_integer x) ≡ Some x
+
+round_trip m x low high =
+    strict_complete m (of_integer x) x (low, high, refl)
+
+-- This conclusion uses only the independent grammar and range.
+
+abbrev pub SignedText :
+    ℕ → Bytes → ℤ → Type 0
+
+SignedText m xs x =
+    (negsuc m ≤ℤ x)
+    × (x ≤ℤ pos m)
+    × Numeral x xs
+
+pub reader_sound :
+    (m : ℕ) (xs : Bytes) (x : ℤ)
+    → strict m xs ≡ Some x
+    → SignedText m xs x
+
+reader_sound m xs x h =
+    let c = strict_sound m xs x h in
+
+    (c.0, c.1,
+     subst (Numeral x) (sym c.2) (written x))
+
+-- ---- Agreement with core's integer parser
+
+-- Equality of the successful graphs also determines refusal.
+
+same_answers :
+    (a b : Option ℤ)
+    → ((x : ℤ) → a ≡ Some x → b ≡ Some x)
+    → ((x : ℤ) → b ≡ Some x → a ≡ Some x)
+    → a ≡ b
+
+same_answers None None _ _ = refl
+same_answers None (Some y) _ back = back y refl
+same_answers (Some x) _ forth _ = sym (forth x refl)
+
+verified_sound :
+    {E : Type 0}
+    (xs : Bytes) (r : Result ℤ E) (x : ℤ)
+    → verified xs r ≡ Some x
+    → Canonical hi xs x
+
+verified_sound _ (Err _) _ h =
+    absurd (cc only h)
+
+verified_sound xs (Ok y) x h =
+    accept_sound hi xs y x h
+
+pub agrees :
+    {E : Type 0}
+    (xs : Bytes) (r : Result ℤ E)
+    → ParsesInteger hi xs r
+    → verified xs r ≡ strict hi xs
+
+agrees xs r parses =
+    same_answers (verified xs r) (strict hi xs)
+        (λ x hit.
+            strict_complete hi xs x
+                (verified_sound xs r x hit))
+        (λ x hit.
+            let c = strict_sound hi xs x hit in
+            let found =
+                reads_integer parses x c.2 c.0 c.1 in
+
+            ap (verified xs) found
+            ∙ accept_complete hi xs x c)
+
+-- ---- Every written integer is UTF-8
+
+digits_utf8 :
+    (xs : Bytes)
+    → AreDigits xs
+    → IsUtf8 xs
+
+digits_utf8 [] _ = utf8_empty
+
+digits_utf8 (b ∷ rest) h =
+    let small : b < 128 =
+        omega only h.0.1 in
+
+    utf8_before b rest
+        (inl (omega only small),
+         ap (λ xs. xs ++ rest)
+            (sym (encode_ascii small)))
+        (digits_utf8 rest h.1)
+
+pub written_utf8 :
+    (x : ℤ)
+    → IsUtf8 (of_integer x)
+
+written_utf8 (pos n) =
+    digits_utf8 (of_natural n) (is_numeral n).1
+
+written_utf8 (negsuc n) =
+    utf8_before 45 (of_natural (suc n))
+        (inl omega, refl)
+        (digits_utf8 (of_natural (suc n))
+            (is_numeral (suc n)).1)
+
+-- The hypothesis matches core::str::from_utf8's first clause.
+
+pub utf8_agrees :
+    {E : Type 0}
+    (xs : Bytes) (r : Result (RefValue Bytes) E)
+    → (elim r [
+          | Ok text ↦ IsUtf8 xs × (text.now ≡ xs)
+          | Err _ ↦ ¬ (IsUtf8 xs)
+        ])
+    → on_utf8 r ≡ strict hi xs
+
+utf8_agrees xs (Ok text) h =
+    ap (strict hi) h.1
+
+utf8_agrees xs (Err _) bad =
+    same_answers None (strict hi xs)
+        (λ _ e. absurd (cc only e))
+        (λ x hit.
+            let c = strict_sound hi xs x hit in
+            let valid =
+                subst IsUtf8 (sym c.2) (written_utf8 x) in
+
+            absurd (bad valid))
+
+-- ---- Narrowing is exactly direct parsing at the smaller width
+
+narrow_step :
+    (m : ℕ) (xs : Bytes) (x : ℤ)
+    → m ≤ hi
+    → (ok : Bool)
+    → (within hi x && text_eq xs (of_integer x)) ≡ ok
+    → narrow m (cond ok (Some x) None)
+        ≡ accept m xs x
+
+narrow_step m xs x small true e =
+    grind only (integers, small, e)
+
+narrow_step m xs x small false e =
+    grind only (integers, small, e)
+
+pub narrow_exact :
+    (m : ℕ) (xs : Bytes)
+    → m ≤ hi
+    → narrow m (strict hi xs) ≡ strict m xs
+
+narrow_exact m xs small =
+    let x = guess xs in
+
+    narrow_step m xs x small
+        (within hi x && text_eq xs (of_integer x))
+        refl
+
+pub int2_exact :
+    (xs : Bytes)
+    → int2 xs ≡ strict 32767 xs
+
+int2_exact xs = narrow_exact 32767 xs omega
+
+pub int4_exact :
+    (xs : Bytes)
+    → int4 xs ≡ strict 2147483647 xs
+
+int4_exact xs = narrow_exact 2147483647 xs omega
+
+pub int2_round_trip :
+    (x : ℤ)
+    → negsuc 32767 ≤ℤ x
+    → x ≤ℤ pos 32767
+    → int2 (of_integer x) ≡ Some x
+
+int2_round_trip x low high =
+    int2_exact (of_integer x)
+    ∙ round_trip 32767 x low high
+
+pub int4_round_trip :
+    (x : ℤ)
+    → negsuc 2147483647 ≤ℤ x
+    → x ≤ℤ pos 2147483647
+    → int4 (of_integer x) ≡ Some x
+
+int4_round_trip x low high =
+    int4_exact (of_integer x)
+    ∙ round_trip 2147483647 x low high
+
+pub int8_round_trip :
+    (x : ℤ)
+    → negsuc hi ≤ℤ x
+    → x ≤ℤ pos hi
+    → int8 (of_integer x) ≡ Some x
+
+int8_round_trip x low high =
+    round_trip hi x low high
+
+pub int2_sound :
+    (xs : Bytes) (x : ℤ)
+    → int2 xs ≡ Some x
+    → SignedText 32767 xs x
+
+int2_sound xs x hit =
+    reader_sound 32767 xs x
+        (sym (int2_exact xs) ∙ hit)
+
+pub int4_sound :
+    (xs : Bytes) (x : ℤ)
+    → int4 xs ≡ Some x
+    → SignedText 2147483647 xs x
+
+int4_sound xs x hit =
+    reader_sound 2147483647 xs x
+        (sym (int4_exact xs) ∙ hit)
+
+pub int8_sound :
+    (xs : Bytes) (x : ℤ)
+    → int8 xs ≡ Some x
+    → SignedText hi xs x
+
+int8_sound xs x hit =
+    reader_sound hi xs x hit
+
+-- ---- Independent boolean grammar
+
+abbrev pub BooleanText :
+    Bool → Bytes → Type 0
+
+BooleanText true xs = xs ≡ [ 116 ]
+BooleanText false xs = xs ≡ [ 102 ]
+
+pub boolean_written :
+    (b : Bool)
+    → BooleanText b (truth b)
+
+boolean_written true = refl
+boolean_written false = refl
+
+pub boolean_round_trip :
+    (b : Bool)
+    → boolean (truth b) ≡ Some b
+
+boolean_round_trip true = refl
+boolean_round_trip false = refl
+
+pub boolean_sound :
+    (xs : Bytes) (b : Bool)
+    → boolean xs ≡ Some b
+    → BooleanText b xs
+
+boolean_sound [] _ e = absurd (cc only e)
+boolean_sound [ x ] true e = grind only e
+boolean_sound [ x ] false e = grind only e
+boolean_sound (_ ∷ _ ∷ _) _ e = absurd (grind only e)

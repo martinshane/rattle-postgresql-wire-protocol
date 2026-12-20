@@ -1,0 +1,170 @@
+//! Deterministic wire fixtures.
+//!
+//! tests/vectors.py checks the contents of the marked catalog against
+//! independent Python calculations before the Rattle tests run.
+
+use crate::{EncodeError, Scan, frame, measure_values, query};
+
+fn frame_case(input: &[u8], cap: usize, want: Scan) {
+    match (frame(input, cap), want) {
+        (Scan::Need(a), Scan::Need(b)) => {
+            assert!(a == b);
+        }
+        (Scan::Bad, Scan::Bad) => {}
+        (Scan::Whole(a, b), Scan::Whole(c, d)) => {
+            assert!(a == c && b == d);
+        }
+        _ => panic!(),
+    }
+}
+
+fn query_case(
+    sql: &[u8],
+    cap: usize,
+    want: Result<&[u8], EncodeError>,
+) {
+    match (query(sql, cap), want) {
+        (Ok(actual), Ok(expected)) => {
+            assert!(actual.as_slice() == expected);
+        }
+        (Err(EncodeError::TooLong), Err(EncodeError::TooLong)) => {}
+        (
+            Err(EncodeError::EmbeddedNul(a)),
+            Err(EncodeError::EmbeddedNul(b)),
+        ) => {
+            assert!(a == b);
+        }
+        _ => panic!(),
+    }
+}
+
+// Large cases use a repeated input byte and a literal expected header.
+// Compare the entire output, including the payload and final NUL.
+fn run_case(
+    count: usize,
+    cap: usize,
+    expected: Result<&[u8], EncodeError>,
+) {
+    let mut sql = Vec::new();
+    sql.extend_with_copies(b'x', count);
+
+    match expected {
+        Ok(head) => {
+            let mut wire = Vec::new();
+            wire.extend_from_bytes(head);
+            wire.extend_from_bytes(sql.as_slice());
+            wire.push(0);
+            query_case(sql.as_slice(), cap, Ok(wire.as_slice()));
+        }
+        Err(e) => {
+            query_case(sql.as_slice(), cap, Err(e));
+        }
+    }
+}
+
+#[test]
+fn catalog() {
+    // BEGIN VECTORS
+    frame_case(b"", 5, Scan::Need(5));
+    frame_case(b"Z", 5, Scan::Need(4));
+    frame_case(b"Z\x00", 5, Scan::Need(3));
+    frame_case(b"Z\x00\x00", 5, Scan::Need(2));
+    frame_case(b"Z\x00\x00\x00", 5, Scan::Need(1));
+    frame_case(b"Z\x00\x00\x00\x05", 5, Scan::Need(1));
+    frame_case(b"Z\x00\x00\x00\x05I", 5, Scan::Whole(90, 6));
+    frame_case(b"Z\x00\x00\x00\x05IZ\x00\x00\x00\x05I", 5, Scan::Whole(90, 6));
+    frame_case(b"Z\x00\x00\x00", 0, Scan::Need(1));
+    frame_case(b"Z\x00\x00\x00\x05I", 4, Scan::Bad);
+    frame_case(b"2\x00\x00\x00\x04", 4, Scan::Whole(50, 5));
+    frame_case(b"2\x00\x00\x00\x04", 3, Scan::Bad);
+    frame_case(b"\xff\x00\x00\x00\x04", 4, Scan::Whole(255, 5));
+    frame_case(b"D\x00\x00\x00\x00", 5, Scan::Bad);
+    frame_case(b"D\x00\x00\x00\x03", 5, Scan::Bad);
+    frame_case(b"D\x00\x00\x00\x06", 5, Scan::Bad);
+    frame_case(b"D\x00\x00\x01\x00", 256, Scan::Need(252));
+    frame_case(b"D\x00\x00\x01\x00ab", 256, Scan::Need(250));
+    frame_case(b"D\x00\x10\x00\x00", 1048577, Scan::Need(1048572));
+    frame_case(b"D\x00\x10\x00\x01", 1048577, Scan::Bad);
+    frame_case(b"D\x80\x00\x00\x00", 4294967295, Scan::Bad);
+    frame_case(b"D\xff\xff\xff\xff", 4294967295, Scan::Bad);
+    query_case(b"", 4, Err(EncodeError::TooLong));
+    query_case(b"", 5, Ok(b"Q\x00\x00\x00\x05\x00"));
+    query_case(b"select 1", 13, Ok(b"Q\x00\x00\x00\x0dselect 1\x00"));
+    query_case(b"select 1", 12, Err(EncodeError::TooLong));
+    query_case(b"\xc3\xa9", 7, Ok(b"Q\x00\x00\x00\x07\xc3\xa9\x00"));
+    query_case(b"\xff", 6, Ok(b"Q\x00\x00\x00\x06\xff\x00"));
+    query_case(b"x\x00y\x00", 9, Err(EncodeError::EmbeddedNul(1)));
+    query_case(b"\x00", 6, Err(EncodeError::EmbeddedNul(0)));
+    query_case(b"x\x00", 7, Err(EncodeError::EmbeddedNul(1)));
+    query_case(b"select 1\x00select 2", 22, Err(EncodeError::EmbeddedNul(8)));
+    query_case(b"\x00", 5, Err(EncodeError::TooLong));
+    query_case(b"a\x0d\x0a", 8, Ok(b"Q\x00\x00\x00\x08a\x0d\x0a\x00"));
+    run_case(251, 256, Ok(b"Q\x00\x00\x01\x00"));
+    run_case(1048571, 1048577, Ok(b"Q\x00\x10\x00\x00"));
+    run_case(1048572, 1048577, Err(EncodeError::TooLong));
+    // END VECTORS
+}
+
+#[test]
+fn measure_examples() {
+    assert!(measure_values(&[], 2) == Some(2));
+    assert!(measure_values(&[], 1).is_none());
+
+    let nulls: [Option<&[u8]>; 1] = [None];
+    let empty: [Option<&[u8]>; 1] = [Some(b"")];
+
+    assert!(measure_values(&nulls, 6) == Some(6));
+    assert!(measure_values(&empty, 6) == Some(6));
+    assert!(measure_values(&nulls, 5).is_none());
+    assert!(measure_values(&empty, 5).is_none());
+
+    let mixed: [Option<&[u8]>; 3] = [
+        None,
+        Some(b""),
+        Some(b"ab"),
+    ];
+
+    assert!(measure_values(&mixed, 15).is_none());
+    assert!(measure_values(&mixed, 16) == Some(16));
+    assert!(measure_values(&mixed, 17) == Some(16));
+
+    let binary: [Option<&[u8]>; 1] = [Some(b"a\x00b")];
+
+    assert!(measure_values(&binary, 9) == Some(9));
+    assert!(measure_values(&binary, 8).is_none());
+}
+
+#[test]
+fn measure_count_boundary() {
+    let mut many: Vec<Option<&[u8]>> = Vec::new();
+
+    many.extend_with_copies(None, 65535);
+
+    assert!(measure_values(many.as_slice(), 262142) == Some(262142));
+    assert!(measure_values(many.as_slice(), 262141).is_none());
+
+    many.push(None);
+
+    assert!(measure_values(many.as_slice(), 1048576).is_none());
+}
+
+#[test]
+fn measure_size_boundary() {
+    let mut bytes = Vec::new();
+    bytes.extend_with_copies(b'x', 1048570);
+
+    assert!(
+        measure_values(&[Some(bytes.as_slice())], 1048577)
+            == Some(1048576)
+    );
+
+    assert!(
+        measure_values(&[Some(bytes.as_slice())], 1048575).is_none()
+    );
+
+    bytes.push(b'x');
+
+    assert!(
+        measure_values(&[Some(bytes.as_slice())], 1048577).is_none()
+    );
+}

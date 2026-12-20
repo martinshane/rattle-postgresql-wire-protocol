@@ -1,0 +1,96 @@
+//! PostgreSQL ErrorResponse and NoticeResponse bodies.
+//!
+//! The caller selects this decoder for backend tags E and N.
+//! Unknown codes remain available in the returned wire-order list.
+//! Each lookup ignores unrelated codes and returns the first match.
+
+use crate::{BackendError, MAX_MESSAGE};
+use crate::cstring;
+ghost { from Rattle.pg_wire.specs.Diagnostic use decode, first };
+
+/// Read the entire diagnostic body, including its final code zero.
+///
+/// max_fields is inclusive. It bounds the number of allocated
+/// descriptors, including for unrecognized field codes.
+///
+/// A diagnostic must contain at least one field. Each field may
+/// have an empty value, and the final code byte is mandatory.
+///
+/// Every successful payload slice borrows the supplied body.
+/// No partial fields are returned on an error.
+#[total]
+pub fn diagnostic_fields<'a>(
+    body: &'a [u8],
+    max_fields: usize,
+) -> Result<Vec<(u8, &'a [u8])>, BackendError>
+    ensures {
+        result ≡ decode max_fields body.now
+    }
+{
+    if body.len() > MAX_MESSAGE {
+        return Err(BackendError::BodyTooLarge(MAX_MESSAGE));
+    }
+
+    let mut out = Vec::new();
+    let mut rest = body;
+    let mut left = max_fields;
+
+    'scan: loop {
+        let offset = body.len() - rest.len();
+
+        let Some((id, bytes)) = rest.split_first() else {
+            return Err(BackendError::MissingTerminator(body.len()));
+        };
+
+        let code = *id;
+
+        if code == 0 {
+            if bytes.len() != 0 {
+                return Err(BackendError::ExtraBytes(offset + 1));
+            }
+
+            if out.is_empty() {
+                return Err(BackendError::EmptyFields(0));
+            }
+
+            return Ok(out);
+        }
+
+        if left == 0 {
+            return Err(BackendError::TooManyFields(offset));
+        }
+
+        let Some((text, later)) = cstring::cut(bytes) else {
+            return Err(BackendError::Unterminated(offset + 1));
+        };
+
+        out.push((code, text));
+        rest = later;
+        left -= 1;
+    }
+}
+
+/// Return the first occurrence of code, including an empty value.
+///
+/// Useful codes include S for localized severity, V for
+/// nonlocalized severity, C for SQLSTATE and M for the message.
+///
+/// An absent field produces None. Duplicate codes are preserved
+/// by diagnostic_fields, so callers can also inspect every instance.
+#[total]
+pub fn diagnostic_field<'a>(
+    items: &[(u8, &'a [u8])],
+    code: u8,
+) -> Option<&'a [u8]>
+    ensures {
+        result ≡ first code items.now
+    }
+{
+    for &item in items {
+        if item.0 == code {
+            return Some(item.1);
+        }
+    }
+
+    None
+}

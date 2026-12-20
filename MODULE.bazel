@@ -1,0 +1,10 @@
+module(name = "rattle_pgwire")
+
+bazel_dep(name = "rattle")
+
+# The pinned box mounts this workspace at /opt/site and the upstream
+# checkout at /opt/rattle.
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,191 @@
+//! PostgreSQL protocol 3.0 DataRow body decoding.
+//!
+//! The caller supplies exactly the body of a backend 'D' message.
+//! The returned vector owns its column descriptors. Every present
+//! column borrows its payload directly from that body.
+//!
+//! No character encoding or column type is assumed here.
+
+use crate::{MAX_MESSAGE, RowError};
+use core::slice::copy_chunk_at;
+ghost { from Rattle.pg_wire.specs.Row use word, full, borrowed, piece, walk, decode };
+
+// The reverse equality supplied by from_be_bytes establishes
+// canonicality of the original word without a runtime re-encoding.
+
+#[total]
+pub(crate) fn count_word(input: &[u8]) -> u16
+    requires {
+        2 ≤ length input.now
+    }
+    ensures {
+        (result ≡ word 2 input.now)
+        × (full 2 input.now ≡ true)
+    }
+{
+    u16::from_be_bytes(copy_chunk_at(input, 0))
+}
+
+#[total]
+fn length_word(input: &[u8]) -> u32
+    requires {
+        4 ≤ length input.now
+    }
+    ensures {
+        (result ≡ word 4 input.now)
+        × (full 4 input.now ≡ true)
+    }
+{
+    u32::from_be_bytes(copy_chunk_at(input, 0))
+}
+
+// Preserve the reference model inside a present nullable value.
+
+#[total]
+fn present<'a>(bytes: &'a [u8]) -> Option<&'a [u8]>
+    ensures {
+        result ≡ borrowed bytes.now
+    }
+{
+    Some(bytes)
+}
+
+/// Read exactly one field, returning the untouched suffix.
+///
+/// offset is the body-relative position of the length word.
+/// All errors from this function identify that position.
+///
+/// A present zero-length field produces Some of an empty slice.
+/// A NULL produces None and consumes only its four length bytes.
+#[total]
+fn read_field<'a>(
+    input: &'a [u8],
+    offset: usize,
+) -> Result<(Option<&'a [u8]>, &'a [u8]), RowError>
+    ensures {
+        elim result [
+          | Ok p ↦
+              (piece offset input.now ≡ Ok (p.0, p.1.now))
+              × (length p.1.now ≤ length input.now)
+          | Err e ↦ piece offset input.now ≡ Err e
+        ]
+    }
+{
+    if input.len() < 4 {
+        return Err(RowError::ShortLength(offset));
+    }
+
+    let n = length_word(input);
+    let tail = input.split_at(4).1;
+
+    if n == 4294967295 {
+        return Ok((None, tail));
+    }
+
+    if n >= 2147483648 {
+        return Err(RowError::NegativeLength(offset));
+    }
+
+    let width = n as usize;
+
+    if width > tail.len() {
+        return Err(RowError::ShortValue(offset));
+    }
+
+    let (part, later) = tail.split_at(width);
+
+    Ok((present(part), later))
+}
+
+/// Collect exactly count fields and require an empty suffix.
+///
+/// total includes the count word. It remains fixed while rest
+/// shrinks, so total - rest.len() gives the next body offset.
+///
+/// Grow the vector only after successfully reading a field.
+#[total]
+fn collect<'a>(
+    input: &'a [u8],
+    count: usize,
+    total: usize,
+) -> Result<Vec<Option<&'a [u8]>>, RowError>
+    requires {
+        length input.now ≤ total
+    }
+    ensures {
+        result ≡ walk count total input.now []
+    }
+{
+    let mut out = Vec::new();
+    let mut rest = input;
+    let mut left = count;
+
+    'columns: loop {
+        let offset = total - rest.len();
+
+        if left == 0 {
+            if rest.len() != 0 {
+                return Err(RowError::Trailing(offset));
+            }
+
+            return Ok(out);
+        }
+
+        let (item, later) = match read_field(rest, offset) {
+            Ok(pair) => pair,
+            Err(e) => return Err(e),
+        };
+
+        out.push(item);
+        rest = later;
+        left -= 1;
+    }
+}
+
+/// Decode one complete backend DataRow body.
+///
+/// Pass the bytes after the tag and four-byte message length.
+/// The caller checks the backend tag and isolates the body with
+/// frame() before calling this function on a received message.
+///
+/// max_columns is an inclusive caller limit. The two-byte count
+/// also bounds every successful result to at most 65535 columns.
+///
+/// The standalone body ceiling is MAX_MESSAGE bytes. This permits
+/// decoding every successfully measured nullable value block.
+/// A received message is additionally subject to frame()'s cap,
+/// which includes the four-byte length preceding the body.
+///
+/// Error priority is body size, complete count, column limit,
+/// the first malformed column, then unconsumed trailing bytes.
+///
+/// Every reported offset is zero-based relative to the body.
+/// No partial vector is returned on failure.
+///
+/// The caller remains responsible for aggregate buffering,
+/// row counts, expected column types and column format codes.
+#[total]
+pub fn data_row<'a>(
+    body: &'a [u8],
+    max_columns: usize,
+) -> Result<Vec<Option<&'a [u8]>>, RowError>
+    ensures {
+        result ≡ decode max_columns body.now
+    }
+{
+    if body.len() > MAX_MESSAGE {
+        return Err(RowError::BodyLimit(MAX_MESSAGE));
+    }
+
+    if body.len() < 2 {
+        return Err(RowError::ShortCount(0));
+    }
+
+    let count = count_word(body) as usize;
+
+    if count > max_columns {
+        return Err(RowError::ColumnLimit(0));
+    }
+
+    collect(body.split_at(2).1, count, body.len())
+}

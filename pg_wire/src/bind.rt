@@ -1,0 +1,165 @@
+//! PostgreSQL protocol 3.0 Bind messages.
+//!
+//! Both format-code counts are zero. The server therefore uses
+//! its default text format for parameters and results.
+//!
+//! All refusal checks precede the first modification of the output.
+//! A successful call appends exactly one message.
+
+use crate::{BindError, MAX_MESSAGE, measure_values};
+use core::slice::words::find_byte;
+ghost { from Rattle.pg_wire.specs.Bind use Writes, field, block, size, packet };
+
+/// Emit one already measured nullable field.
+///
+/// The enclosing measurement bounds every present payload.
+/// The all-ones length word represents NULL. A present empty
+/// value receives an ordinary zero length word.
+#[total]
+fn write_one(p: Option<&[u8]>, out: &mut Vec<u8>)
+    requires {
+        specs.payload p ≤ 1048576
+    }
+    ensures {
+        out.new ≡ out.old ++ field p
+    }
+{
+    match p {
+        None => {
+            out.extend_from_bytes(b"\xff\xff\xff\xff");
+        }
+        Some(bytes) => {
+            let word = (bytes.len() as u32).to_be_bytes();
+            out.extend_from_bytes(&word);
+            out.extend_from_bytes(bytes);
+        }
+    }
+}
+
+/// Append the two-byte count and all fields in input order.
+///
+/// The caller has already established the count and size bounds.
+#[total]
+fn write_values(
+    params: &[Option<&[u8]>],
+    out: &mut Vec<u8>,
+)
+    requires {
+        (length params.now ≤ 65535)
+        × (specs.fields params.now ≤ 1048576)
+    }
+    ensures {
+        out.new ≡ out.old ++ block params.now
+    }
+{
+    let count = (params.len() as u16).to_be_bytes();
+    out.extend_from_bytes(&count);
+
+    for &p in params {
+        write_one(p, out);
+    }
+}
+
+/// Emit a complete Bind message after preflight.
+///
+/// Keeping emission separate gives the append operations an exact
+/// byte contract independent of the validation control flow.
+#[total]
+fn write_message(
+    portal: &[u8],
+    statement: &[u8],
+    params: &[Option<&[u8]>],
+    n: u32,
+    out: &mut Vec<u8>,
+)
+    requires {
+        (length params.now ≤ 65535)
+        × (n ≡ size portal.now statement.now params.now)
+        × (n ≤ 1048576)
+    }
+    ensures {
+        out.new ≡ out.old
+            ++ packet portal.now statement.now params.now
+    }
+{
+    out.push(b'B');
+
+    let word = n.to_be_bytes();
+    out.extend_from_bytes(&word);
+
+    out.extend_from_bytes(portal);
+    out.push(0);
+
+    out.extend_from_bytes(statement);
+    out.push(0);
+
+    out.extend_from_bytes(b"\x00\x00"); // parameter formats
+    write_values(params, out);
+    out.extend_from_bytes(b"\x00\x00"); // result formats
+}
+
+/// Append one text-format Bind message.
+///
+/// Empty names select the unnamed portal and prepared statement.
+///
+/// The count limit is inclusive. The message cap counts the four
+/// length bytes and the body. The tag and any earlier bytes in out
+/// are excluded from that cap.
+///
+/// Refusal priority is parameter count, total size, portal NUL,
+/// then statement NUL. A name error reports its first zero byte.
+///
+/// Values are length-delimited byte strings. None represents SQL NULL.
+/// The caller supplies values acceptable to the selected PostgreSQL
+/// parameter types and client encoding. This wire primitive preserves
+/// all payload bytes, including embedded zero bytes.
+///
+/// The caller remains responsible for the aggregate output budget.
+#[total]
+pub fn bind(
+    portal: &[u8],
+    statement: &[u8],
+    params: &[Option<&[u8]>],
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), BindError>
+    ensures {
+        Writes cap portal.now statement.now params.now
+            out.old out.new result
+    }
+{
+    if params.len() > 65535 {
+        return Err(BindError::TooManyParams);
+    }
+
+    let Some(block_len) = measure_values(params, cap) else {
+        return Err(BindError::TooLarge);
+    };
+
+    // Outside the measured block are four length bytes,
+    // two name terminators and two two-byte format counts.
+    let n = portal.len() as u128
+        + statement.len() as u128
+        + block_len as u128
+        + 10;
+
+    if n > cap as u128 {
+        return Err(BindError::TooLarge);
+    }
+
+    if n > MAX_MESSAGE as u128 {
+        return Err(BindError::TooLarge);
+    }
+
+    if let Some(i) = find_byte(0, portal) {
+        return Err(BindError::PortalNul(i));
+    }
+
+    if let Some(i) = find_byte(0, statement) {
+        return Err(BindError::StatementNul(i));
+    }
+
+    write_message(portal, statement, params, n as u32, out);
+
+    Ok(())
+}

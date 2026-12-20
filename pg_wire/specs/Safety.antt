@@ -1,0 +1,187 @@
+-- Structural framing properties independent of the operational
+-- header reader and of the Query serialization expression.
+--
+-- Frame describes a decomposition into a tag, exactly four length
+-- bytes, a body and an arbitrary untouched suffix.
+--
+-- Its length is interpreted by accumulating base-256 digits from
+-- left to right. The grammar does not use big_endian, of_big_endian,
+-- header, declared, fits, valid or Scanned.
+
+from Rattle.pg_wire.types use Whole
+
+from Rattle.pg_wire.specs use
+    Bytes, Query, Scanned, declared, header
+
+from RattleGenerated.Prelude use
+    Ok, [], drop, length, refl, take, ℕ,
+    ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.core.specs.Numbers.Bits use
+    big_endian, of_big_endian
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+
+from Rattle.std.specs.System.Path.Parts use Lacks
+from Rattle.std.specs.System.Path.Lemmas use lacks_all
+
+from native.List use
+    length-append, length-drop, length-take_of_le,
+    take-append-drop, drop-drop
+
+from std.List use append-nil
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Independent tagged-message grammar
+
+abbrev pub number : ℕ → Bytes → ℕ
+number n [] = n
+number n (b ∷ bs) = number (256 * n + b) bs
+
+abbrev pub Frame :
+    ℕ → ℕ → Bytes → Bytes → Bytes → Type 0
+
+Frame cap tag wire body tail =
+    (h : Bytes)
+    × (length h ≡ 4)
+    × (wire ≡ tag ∷ (h ++ (body ++ tail)))
+    × (number 0 h ≡ 4 + length body)
+    × (4 + length body ≤ cap)
+    × (4 + length body ≤ 1048576)
+
+-- ---- Arithmetic bridges
+
+-- The independent accumulator and the standard reader agree on
+-- four bytes. The impossible widths are discharged explicitly.
+
+pub four_value :
+    (h : Bytes)
+    → length h ≡ 4
+    → number 0 h ≡ of_big_endian h
+
+four_value [] eq = absurd (omega only eq)
+four_value [ _ ] eq = absurd (omega only eq)
+four_value [ _, _ ] eq = absurd (omega only eq)
+four_value [ _, _, _ ] eq = absurd (omega only eq)
+four_value [ a, b, c, d ] _ = omega only
+four_value (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) eq =
+    absurd (omega only eq)
+
+-- The two-byte bridge will also serve the value-block count.
+
+pub be16_again :
+    (n : ℕ)
+    → n < 65536
+    → of_big_endian (big_endian 2 n) ≡ n
+
+be16_again n fits = omega only fits
+
+pub be32_again :
+    (n : ℕ)
+    → n < 4294967296
+    → of_big_endian (big_endian 4 n) ≡ n
+
+be32_again n fits = omega only fits
+
+-- ---- Exact first-message decomposition
+
+-- The reported offset identifies the complete first message.
+-- Its body has precisely stop - 5 bytes.
+-- The suffix begins at precisely stop, regardless of its contents.
+
+pub frame_safe :
+    (cap : ℕ) (xs : Bytes) (tag stop : ℕ)
+    → Scanned cap xs (Whole tag stop)
+    → (5 ≤ stop)
+      × (stop ≤ length xs)
+      × (length (take (stop - 5) (drop 5 xs)) ≡ stop - 5)
+      × Frame cap tag xs
+          (take (stop - 5) (drop 5 xs))
+          (drop stop xs)
+
+frame_safe cap xs tag stop p =
+    let k = stop - 5 in
+    let body = take k (drop 5 xs) in
+    let h = header xs in
+
+    let width : length h ≡ 4 =
+        length-take_of_le 4 (drop 1 xs)
+            (omega only (p.0, length-drop 1 xs)) in
+
+    let size : length body ≡ k =
+        length-take_of_le k (drop 5 xs)
+            (omega only (p.6, length-drop 5 xs)) in
+
+    let offset : 5 + k ≡ stop =
+        omega only (p.2, p.5) in
+
+    let used : declared xs ≡ 4 + length body =
+        omega only (p.2, p.5, size) in
+
+    let suffix : drop k (drop 5 xs) ≡ drop stop xs =
+        drop-drop k 5 xs
+        ∙ ap (λ i. drop i xs) offset in
+
+    let split : drop 5 xs ≡ body ++ drop stop xs =
+        sym (take-append-drop k (drop 5 xs))
+        ∙ ap (λ ys. body ++ ys) suffix in
+
+    let head : drop 1 xs ≡ h ++ drop 5 xs =
+        sym (take-append-drop 4 (drop 1 xs))
+        ∙ ap (λ ys. h ++ ys) (drop-drop 4 1 xs) in
+
+    let wire : xs ≡ tag ∷ (h ++ (body ++ drop stop xs)) =
+        drop_at xs 0 {x = tag} p.1
+        ∙ ap (λ ys. tag ∷ ys)
+            (head ∙ ap (λ ys. h ++ ys) split) in
+
+    (omega only (p.2, p.5),
+     p.6,
+     size,
+     (h,
+      width,
+      wire,
+      four_value h width ∙ used,
+      omega only (used, p.3),
+      omega only (used, p.4)))
+
+-- ---- Query is exactly one complete frame
+
+-- Lacks here is the structural, recursive absence predicate.
+-- The empty tail rules out any second message or trailing bytes.
+-- The tag and body in the conclusion are fixed independently of
+-- the serialization expression in Query.
+
+pub query_safe :
+    (cap : ℕ) (sql wire : Bytes)
+    → Query cap sql (Ok wire)
+    → Lacks 0 sql
+      × Frame cap 81 wire (sql ++ [ 0 ]) []
+
+query_safe cap sql wire p =
+    let n = length sql + 5 in
+    let h = big_endian 4 n in
+    let body = sql ++ [ 0 ] in
+
+    let width : length h ≡ 4 = refl in
+
+    let used : n ≡ 4 + length body =
+        omega only (length-append sql [ 0 ]) in
+
+    let exact : wire ≡ 81 ∷ (h ++ (body ++ [])) =
+        p.3
+        ∙ ap (λ ys. 81 ∷ (h ++ ys)) (sym (append-nil body)) in
+
+    let decoded : number 0 h ≡ 4 + length body =
+        four_value h width
+        ∙ be32_again n (omega only p.1)
+        ∙ used in
+
+    (lacks_all 0 sql p.2,
+     (h,
+      width,
+      exact,
+      decoded,
+      omega only (used, p.0),
+      omega only (used, p.1)))

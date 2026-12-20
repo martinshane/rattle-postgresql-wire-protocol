@@ -1,0 +1,35 @@
+-- Connect the implementation's library calls to the independent
+-- specification. Both functions have a single return expression.
+--
+-- The intermediate Result values remain available in the
+-- generated facts without naming a match arm.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Scalar ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pg_wire.crate.needs use
+    scalar-read_text-returns-goal,
+    scalar-read_i64-returns-goal
+
+from Rattle.pg_wire.specs.ScalarSafety use
+    agrees, utf8_agrees
+
+from std.Path use ◌∙◌
+
+pub scalar-read_text-returns {𝓁} :
+    scalar-read_text-returns-goal {𝓁}
+
+scalar-read_text-returns it =
+    it.finish_parse.ensures.value
+    ∙ agrees it.args.text.now
+        it.parse.result
+        it.parse.ensures.value
+
+pub scalar-read_i64-returns {𝓁} :
+    scalar-read_i64-returns-goal {𝓁}
+
+scalar-read_i64-returns it =
+    it.finish_utf8.ensures.value
+    ∙ utf8_agrees it.args.raw.now
+        it.from_utf8.result
+        it.from_utf8.ensures.value

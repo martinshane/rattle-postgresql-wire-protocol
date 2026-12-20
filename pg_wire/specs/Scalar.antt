@@ -1,0 +1,114 @@
+-- Canonical PostgreSQL text scalars.
+--
+-- Signed integers use the pinned core decimal serializer.
+-- The reader specification uses mathematical arithmetic.
+-- An implementation may instead use the library's bounded parser
+-- and verify the spelling of its successful result.
+--
+-- SQL NULL is handled outside these scalar conversions.
+
+from Rattle.pg_wire.specs use Bytes
+
+from RattleGenerated.Prelude use
+    Bool, [], Option, None, Some, Result, Ok, Err,
+    cond, eqb, false, length, true, ℕ, ℤ, pos,
+    ◌&&◌, ◌-◌, ◌^◌, ◌∷◌
+
+from RattleIntegers.Integer use negative, negsuc, leb_ℤ
+
+from Rattle.core.specs.Numbers.Decimal use
+    of_integer, value_after
+
+from Rattle.core.specs.Traits.Cmp use text_eq
+from RattleOwnership.References use RefValue
+
+-- ---- Signed decimal integers
+
+abbrev pub hi : ℕ
+hi = 2 ^ 63 - 1
+
+abbrev pub within : ℕ → ℤ → Bool
+within m x =
+    leb_ℤ (negsuc m) x && leb_ℤ x (pos m)
+
+-- A candidate alone is never sufficient for acceptance.
+-- Even malformed input has a mathematical candidate.
+-- The spelling check below establishes the complete grammar.
+
+abbrev pub guess : Bytes → ℤ
+guess [] = pos 0
+guess (b ∷ bs) =
+    cond (eqb b 45)
+        (negative (value_after 0 bs))
+        (pos (value_after 0 (b ∷ bs)))
+
+abbrev pub accept :
+    ℕ → Bytes → ℤ → Option ℤ
+
+accept m xs x =
+    cond (within m x && text_eq xs (of_integer x))
+        (Some x)
+        None
+
+abbrev pub strict :
+    ℕ → Bytes → Option ℤ
+
+strict m xs =
+    accept m xs (guess xs)
+
+-- ---- The implementation's two library boundaries
+
+-- A successful standard-library parse still has to pass
+-- the canonical spelling check.
+
+abbrev pub verified :
+    {E : Type 0} → Bytes → Result ℤ E → Option ℤ
+
+verified _ (Err _) = None
+verified xs (Ok x) = accept hi xs x
+
+-- UTF-8 failure rules out every canonical integer spelling.
+-- ScalarSafety proves this implication.
+
+abbrev pub on_utf8 :
+    {E : Type 0} → Result (RefValue Bytes) E → Option ℤ
+
+on_utf8 (Err _) = None
+on_utf8 (Ok text) = strict hi text.now
+
+-- ---- Checked narrowing
+
+abbrev pub narrow :
+    ℕ → Option ℤ → Option ℤ
+
+narrow _ None = None
+narrow m (Some x) =
+    cond (within m x) (Some x) None
+
+abbrev pub int2 : Bytes → Option ℤ
+int2 xs = narrow 32767 (strict hi xs)
+
+abbrev pub int4 : Bytes → Option ℤ
+int4 xs = narrow 2147483647 (strict hi xs)
+
+abbrev pub int8 : Bytes → Option ℤ
+int8 xs = strict hi xs
+
+-- ---- PostgreSQL boolean output spelling
+
+abbrev pub truth : Bool → Bytes
+truth true = [ 116 ]
+truth false = [ 102 ]
+
+abbrev pub boolean : Bytes → Option Bool
+
+boolean [] = None
+
+boolean (b ∷ rest) =
+    cond (eqb (length rest) 0)
+        (cond (eqb b 116)
+            (Some true)
+            (cond (eqb b 102)
+                (Some false)
+                None))
+        None

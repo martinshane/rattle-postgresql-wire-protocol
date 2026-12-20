@@ -1,0 +1,219 @@
+//! Fixed synthetic requests for the interoperability harness.
+//!
+//! The host cannot supply arbitrary SQL through this interface.
+//! Scalar selectors accept only canonical decimal input.
+//! N and B exercise local refusals without producing wire packets.
+
+use pg_wire::{DEFAULT_CAP, BindError, EncodeError, ObjectKind};
+use pg_wire::{Parameter, PgType, parameters, views};
+use pg_wire::{query, parse, bind, describe, execute, sync, terminate};
+use pg_wire::{read_i16, read_i32, read_i64};
+
+#[total]
+fn message(bytes: &[u8]) -> Vec<u8>
+    ensures {
+        result ≡ bytes.now
+    }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(bytes);
+    out
+}
+
+/// Append one complete extended-query sequence.
+///
+/// The first statement and portal are unnamed.
+/// Zero Execute rows means no row limit.
+#[total]
+fn extended(
+    sql: &[u8],
+    ids: &[u32],
+    values: &[Option<&[u8]>],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+
+    parse(b"", sql, ids, DEFAULT_CAP, &mut out).ok()?;
+    bind(b"", b"", values, DEFAULT_CAP, &mut out).ok()?;
+    describe(
+        ObjectKind::Portal,
+        b"",
+        DEFAULT_CAP,
+        &mut out,
+    ).ok()?;
+    execute(b"", 0, DEFAULT_CAP, &mut out).ok()?;
+    sync(DEFAULT_CAP, &mut out).ok()?;
+
+    Some(out)
+}
+
+/// Both the Parse OIDs and the Bind values come from one list.
+#[total]
+fn typed(
+    sql: &[u8],
+    items: &[Parameter<'_>],
+) -> Option<Vec<u8>> {
+    let (ids, storage) = parameters(items)?;
+    let values = views(storage.as_slice());
+
+    extended(sql, ids.as_slice(), values.as_slice())
+}
+
+#[total]
+fn fixture() -> Option<Vec<u8>> {
+    let items = [
+        Parameter::Int2(i16::MIN),
+        Parameter::Int2(i16::MAX),
+        Parameter::Int4(i32::MIN),
+        Parameter::Int4(i32::MAX),
+        Parameter::Int8(i64::MIN),
+        Parameter::Int8(i64::MAX),
+        Parameter::Bool(true),
+        Parameter::Bool(false),
+        Parameter::Text("π'\\\n雪"),
+        Parameter::Text(""),
+        Parameter::Null(PgType::TextType),
+    ];
+
+    typed(
+        b"SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11 FROM pgwire_fixture",
+        &items,
+    )
+}
+
+/// The complete input is validated before construction of a request.
+#[total]
+pub(crate) fn number(
+    width: u8,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    if width == b'2' {
+        let n = read_i16(raw)?;
+        let items = [Parameter::Int2(n)];
+        return typed(b"SELECT $1", &items);
+    }
+
+    if width == b'4' {
+        let n = read_i32(raw)?;
+        let items = [Parameter::Int4(n)];
+        return typed(b"SELECT $1", &items);
+    }
+
+    if width == b'8' {
+        let n = read_i64(raw)?;
+        let items = [Parameter::Int8(n)];
+        return typed(b"SELECT $1", &items);
+    }
+
+    None
+}
+
+/// A sequence that also lies in the comparison implementation's
+/// supported domain. Parse leaves all types to the server.
+#[total]
+fn shared() -> Option<Vec<u8>> {
+    let empty: &[u8] = b"";
+    let values = [Some(empty), None];
+
+    let mut out = extended(
+        b"select $1::text, $2::text",
+        &[],
+        &values,
+    )?;
+
+    terminate(DEFAULT_CAP, &mut out).ok()?;
+    Some(out)
+}
+
+#[total]
+fn embedded_nul() -> Option<Vec<u8>> {
+    let Err(EncodeError::EmbeddedNul(at)) =
+        query(b"select 1\x00select 2", DEFAULT_CAP)
+    else {
+        return None;
+    };
+
+    if at != 8 {
+        return None;
+    }
+
+    Some(message(b"EmbeddedNul(8)\n"))
+}
+
+/// Exercise the actual Bind entry point at the first unrepresentable
+/// parameter count. Check preservation of a nonempty destination.
+#[total]
+fn excess_count() -> Option<Vec<u8>> {
+    let mut params: Vec<Option<&[u8]>> = Vec::new();
+    params.extend_with_copies(None, 65536);
+
+    let prefix: &[u8] = b"keep";
+    let mut out = message(prefix);
+
+    let Err(BindError::TooManyParams) = bind(
+        b"",
+        b"",
+        params.as_slice(),
+        DEFAULT_CAP,
+        &mut out,
+    ) else {
+        return None;
+    };
+
+    if out.as_slice() != prefix {
+        return None;
+    }
+
+    Some(message(b"TooManyParams\n"))
+}
+
+/// Selectors that accept no additional input.
+///
+/// Q  simple Query control
+/// Z  one row with no columns
+/// T  all supported types and signed endpoints
+/// E  deliberately absent relation, followed by Sync
+/// F  shared valid comparison sequence
+/// X  Terminate
+/// N  embedded-NUL refusal
+/// B  parameter-count refusal
+#[total]
+pub(crate) fn fixed(op: u8) -> Option<Vec<u8>> {
+    if op == b'Q' {
+        return query(b"select 1", DEFAULT_CAP).ok();
+    }
+
+    if op == b'Z' {
+        return query(
+            b"SELECT FROM pgwire_fixture",
+            DEFAULT_CAP,
+        ).ok();
+    }
+
+    if op == b'T' {
+        return fixture();
+    }
+
+    if op == b'E' {
+        return typed(b"SELECT * FROM pgwire_missing", &[]);
+    }
+
+    if op == b'F' {
+        return shared();
+    }
+
+    if op == b'X' {
+        let mut out = Vec::new();
+        terminate(DEFAULT_CAP, &mut out).ok()?;
+        return Some(out);
+    }
+
+    if op == b'N' {
+        return embedded_nul();
+    }
+
+    if op == b'B' {
+        return excess_count();
+    }
+
+    None
+}

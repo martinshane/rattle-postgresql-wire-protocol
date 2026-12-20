@@ -1,0 +1,226 @@
+//! Independent backend-message fixtures from tests/vectors.py.
+//!
+//! Diagnostic success checks both the complete ordered list
+//! and the S, V, C and M lookups, in that order.
+
+use crate::{Ack, BackendError, Column, Transaction};
+use crate::{acknowledgement, command_complete, ready_for_query};
+use crate::{diagnostic_field, diagnostic_fields, row_description};
+
+fn val(bytes: &[u8]) -> &[u8] {
+    bytes
+}
+
+fn same_error(actual: BackendError, expected: BackendError) {
+    match (actual, expected) {
+        (BackendError::BodyTooLarge(a), BackendError::BodyTooLarge(b)) => {
+            assert!(a == b);
+        }
+        (BackendError::MissingStatus(a), BackendError::MissingStatus(b)) => {
+            assert!(a == b);
+        }
+        (BackendError::InvalidStatus(a), BackendError::InvalidStatus(b)) => {
+            assert!(a == b);
+        }
+        (BackendError::UnknownAck(a), BackendError::UnknownAck(b)) => {
+            assert!(a == b);
+        }
+        (BackendError::ExtraBytes(a), BackendError::ExtraBytes(b)) => {
+            assert!(a == b);
+        }
+        (BackendError::Unterminated(a), BackendError::Unterminated(b)) => {
+            assert!(a == b);
+        }
+        (
+            BackendError::MissingTerminator(a),
+            BackendError::MissingTerminator(b),
+        ) => {
+            assert!(a == b);
+        }
+        (BackendError::EmptyFields(a), BackendError::EmptyFields(b)) => {
+            assert!(a == b);
+        }
+        (
+            BackendError::TooManyFields(a),
+            BackendError::TooManyFields(b),
+        ) => {
+            assert!(a == b);
+        }
+        (BackendError::MissingCount(a), BackendError::MissingCount(b)) => {
+            assert!(a == b);
+        }
+        (
+            BackendError::ShortMetadata(a),
+            BackendError::ShortMetadata(b),
+        ) => {
+            assert!(a == b);
+        }
+        (BackendError::BadFormat(a), BackendError::BadFormat(b)) => {
+            assert!(a == b);
+        }
+        _ => panic!(),
+    }
+}
+
+fn ready(body: &[u8], want: Result<Transaction, BackendError>) {
+    match (ready_for_query(body), want) {
+        (Ok(actual), Ok(expected)) => {
+            assert!(actual == expected);
+        }
+        (Err(actual), Err(expected)) => same_error(actual, expected),
+        _ => panic!(),
+    }
+}
+
+fn ack(tag: u8, body: &[u8], want: Result<Ack, BackendError>) {
+    match (acknowledgement(tag, body), want) {
+        (Ok(actual), Ok(expected)) => {
+            assert!(actual == expected);
+        }
+        (Err(actual), Err(expected)) => same_error(actual, expected),
+        _ => panic!(),
+    }
+}
+
+fn command(body: &[u8], want: Result<&[u8], BackendError>) {
+    match (command_complete(body), want) {
+        (Ok(actual), Ok(expected)) => {
+            assert!(actual == expected);
+        }
+        (Err(actual), Err(expected)) => same_error(actual, expected),
+        _ => panic!(),
+    }
+}
+
+fn diag<'a>(
+    body: &'a [u8],
+    limit: usize,
+    want: Result<(&[(u8, &'a [u8])], &[Option<&'a [u8]>]), BackendError>,
+) {
+    match (diagnostic_fields(body, limit), want) {
+        (Ok(actual), Ok((expected, known))) => {
+            let items = actual.as_slice();
+
+            assert!(items == expected);
+
+            let hits: &[Option<&[u8]>] = &[
+                diagnostic_field(items, b'S'),
+                diagnostic_field(items, b'V'),
+                diagnostic_field(items, b'C'),
+                diagnostic_field(items, b'M'),
+            ];
+
+            assert!(hits == known);
+        }
+        (Err(actual), Err(expected)) => same_error(actual, expected),
+        _ => panic!(),
+    }
+}
+
+fn col<'a>(
+    name: &'a [u8],
+    table_oid: u32,
+    attribute: i16,
+    type_oid: u32,
+    type_size: i16,
+    modifier: i32,
+    format: u16,
+) -> Column<'a> {
+    Column {
+        name,
+        table_oid,
+        attribute,
+        type_oid,
+        type_size,
+        modifier,
+        format,
+    }
+}
+
+fn desc<'a>(
+    body: &'a [u8],
+    cap: usize,
+    want: Result<&[Column<'a>], BackendError>,
+) {
+    match (row_description(body, cap), want) {
+        (Ok(actual), Ok(expected)) => {
+            assert!(actual.as_slice() == expected);
+        }
+        (Err(actual), Err(expected)) => same_error(actual, expected),
+        _ => panic!(),
+    }
+}
+
+fn oversized(count: usize, limit: usize) {
+    let mut body = Vec::new();
+    body.extend_with_copies(0, count);
+
+    command(body.as_slice(), Err(BackendError::BodyTooLarge(limit)));
+    diag(body.as_slice(), 0, Err(BackendError::BodyTooLarge(limit)));
+    desc(body.as_slice(), 0, Err(BackendError::BodyTooLarge(limit)));
+}
+
+#[test]
+fn backend_catalog() {
+    // BEGIN VECTORS
+    ready(b"", Err(BackendError::MissingStatus(0)));
+    ready(b"I", Ok(Transaction::Idle));
+    ready(b"T", Ok(Transaction::InTransaction));
+    ready(b"E", Ok(Transaction::Failed));
+    ready(b"X", Err(BackendError::InvalidStatus(0)));
+    ready(b"\x00", Err(BackendError::InvalidStatus(0)));
+    ready(b"IT", Err(BackendError::ExtraBytes(1)));
+    ready(b"X\x00", Err(BackendError::ExtraBytes(1)));
+    ack(49, b"", Ok(Ack::ParseComplete));
+    ack(49, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(50, b"", Ok(Ack::BindComplete));
+    ack(50, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(51, b"", Ok(Ack::CloseComplete));
+    ack(51, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(110, b"", Ok(Ack::NoData));
+    ack(110, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(73, b"", Ok(Ack::EmptyQueryResponse));
+    ack(73, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(115, b"", Ok(Ack::PortalSuspended));
+    ack(115, b"X", Err(BackendError::ExtraBytes(0)));
+    ack(90, b"", Err(BackendError::UnknownAck(0)));
+    ack(90, b"X", Err(BackendError::ExtraBytes(0)));
+    command(b"", Err(BackendError::Unterminated(0)));
+    command(b"\x00", Ok(b""));
+    command(b"SELECT 2\x00", Ok(b"SELECT 2"));
+    command(b"UPDATE 1", Err(BackendError::Unterminated(0)));
+    command(b"X\x00Y", Err(BackendError::ExtraBytes(2)));
+    command(b"\x00\x00", Err(BackendError::ExtraBytes(1)));
+    diag(b"", 2, Err(BackendError::MissingTerminator(0)));
+    diag(b"\x00", 1, Err(BackendError::EmptyFields(0)));
+    diag(b"\x00X", 1, Err(BackendError::ExtraBytes(1)));
+    diag(b"Mx", 1, Err(BackendError::Unterminated(1)));
+    diag(b"Mx\x00", 1, Err(BackendError::MissingTerminator(3)));
+    diag(b"Mx\x00\x00X", 1, Err(BackendError::ExtraBytes(4)));
+    diag(b"Mx\x00Cxx", 2, Err(BackendError::Unterminated(4)));
+    diag(b"Mx\x00Cxx\x00\x00", 1, Err(BackendError::TooManyFields(3)));
+    diag(b"M\x00\x00", 0, Err(BackendError::TooManyFields(0)));
+    diag(b"M\x00\x00", 1, Ok((&[(77, val(b""))], &[None, None, None, Some(val(b""))])));
+    diag(b"?\xff\x00\x00", 1, Ok((&[(63, val(b"\xff"))], &[None, None, None, None])));
+    diag(b"SERROR\x00VERROR\x00C22012\x00Mbad\x00\x00", 4, Ok((&[(83, val(b"ERROR")), (86, val(b"ERROR")), (67, val(b"22012")), (77, val(b"bad"))], &[Some(val(b"ERROR")), Some(val(b"ERROR")), Some(val(b"22012")), Some(val(b"bad"))])));
+    diag(b"Mok\x00?more\x00SNOTICE\x00\x00", 3, Ok((&[(77, val(b"ok")), (63, val(b"more")), (83, val(b"NOTICE"))], &[Some(val(b"NOTICE")), None, None, Some(val(b"ok"))])));
+    diag(b"Mfirst\x00Mlast\x00C12345\x00C54321\x00\x00", 4, Ok((&[(77, val(b"first")), (77, val(b"last")), (67, val(b"12345")), (67, val(b"54321"))], &[None, None, Some(val(b"12345")), Some(val(b"first"))])));
+    desc(b"", 0, Err(BackendError::MissingCount(0)));
+    desc(b"\x00", 1, Err(BackendError::MissingCount(0)));
+    desc(b"\x00\x00", 0, Ok(&[]));
+    desc(b"\x00\x00X", 0, Err(BackendError::ExtraBytes(2)));
+    desc(b"\x00\x01id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00", 0, Err(BackendError::TooManyFields(0)));
+    desc(b"\x00\x01id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00", 1, Ok(&[col(b"id", 42, 3, 23, 4, -1, 0)]));
+    desc(b"\x00\x02id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xfe\x00\x00\x00\x19\xff\xff\xff\xff\xff\xf7\x00\x01", 2, Ok(&[col(b"id", 42, 3, 23, 4, -1, 0), col(b"", 4294967295, -2, 25, -1, -9, 1)]));
+    desc(b"\x00\x01name", 1, Err(BackendError::Unterminated(2)));
+    desc(b"\x00\x01id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00", 1, Err(BackendError::ShortMetadata(5)));
+    desc(b"\x00\x01id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x02", 1, Err(BackendError::BadFormat(21)));
+    desc(b"\x00\x01\x00\xff\xff\xff\xff\xff\xfe\x00\x00\x00\x19\xff\xff\xff\xff\xff\xf7\x01\x00", 1, Err(BackendError::BadFormat(19)));
+    desc(b"\x00\x01id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00X", 1, Err(BackendError::ExtraBytes(23)));
+    desc(b"\x00\x02id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00", 2, Err(BackendError::Unterminated(23)));
+    desc(b"\x00\x02id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xfe\x00\x00\x00\x19\xff\xff\xff\xff\xff\xf7\x00", 2, Err(BackendError::ShortMetadata(24)));
+    desc(b"\x00\x02id\x00\x00\x00\x00*\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xfe\x00\x00\x00\x19\xff\xff\xff\xff\xff\xf7\xff\xff", 2, Err(BackendError::BadFormat(40)));
+    desc(b"\xff\xff", 65534, Err(BackendError::TooManyFields(0)));
+    oversized(1048577, 1048576);
+    // END VECTORS
+}

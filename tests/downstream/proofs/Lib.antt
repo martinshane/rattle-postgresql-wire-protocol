@@ -1,0 +1,27 @@
+-- Exercise a public theorem across a Bazel module boundary.
+--
+-- integer_text proves equality with of_integer.
+-- String.as_bytes preserves the byte-list model.
+-- read_i64 proves equality with Scalar.int8.
+-- ScalarSafety.int8_round_trip discharges the remaining equation.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.probe.crate.needs {𝓁} as needs
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.pg_wire.specs.Scalar use int8
+from Rattle.pg_wire.specs.ScalarSafety use int8_round_trip
+from std.Path use ap, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+pub replay-returns : needs.replay-returns-goal
+
+replay-returns it =
+    it.read_i64.ensures.value
+    ∙ ap int8
+        (it.as_bytes.ensures.same
+         ∙ it.integer_text.ensures.value)
+    ∙ int8_round_trip it.args.n (grind auto) (grind auto)

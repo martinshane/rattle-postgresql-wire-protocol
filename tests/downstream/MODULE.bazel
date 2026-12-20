@@ -1,0 +1,17 @@
+module(name = "pgwire_downstream_probe")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_pgwire")
+
+# This module is copied to a sibling directory of /opt/site.
+# The overrides belong to the consuming root module.
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+local_path_override(
+    module_name = "rattle_pgwire",
+    path = "../site",
+)

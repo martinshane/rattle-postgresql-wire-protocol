@@ -1,0 +1,146 @@
+//! Bind fixtures with independent expectations from tests/vectors.py.
+//!
+//! Every case starts with a nonempty output prefix.
+//! Success must preserve that prefix and append exactly the expected
+//! message. Refusal must preserve the entire original output.
+
+use crate::{BindError, Scan, bind, frame};
+
+fn val<'a>(bytes: &'a [u8]) -> Option<&'a [u8]> {
+    Some(bytes)
+}
+
+fn check(
+    portal: &[u8],
+    statement: &[u8],
+    params: &[Option<&[u8]>],
+    cap: usize,
+    want: Result<&[u8], BindError>,
+) {
+    let prefix: &[u8] = b"\xa5\x00\x5a";
+    let mut out = Vec::new();
+    out.extend_from_bytes(prefix);
+
+    let got = bind(portal, statement, params, cap, &mut out);
+
+    let bytes = out.as_slice();
+    assert!(bytes.len() >= prefix.len());
+
+    let (kept, wire) = bytes.split_at(prefix.len());
+    assert!(kept == prefix);
+
+    match (got, want) {
+        (Ok(_), Ok(expected)) => {
+            assert!(wire == expected);
+
+            match frame(wire, cap) {
+                Scan::Whole(tag, end) => {
+                    assert!(tag == b'B');
+                    assert!(end == wire.len());
+                }
+                _ => panic!(),
+            }
+        }
+        (Err(actual), Err(expected)) => {
+            assert!(wire.len() == 0);
+
+            match (actual, expected) {
+                (BindError::TooManyParams, BindError::TooManyParams) => {}
+                (BindError::TooLarge, BindError::TooLarge) => {}
+                (BindError::PortalNul(a), BindError::PortalNul(b)) => {
+                    assert!(a == b);
+                }
+                (
+                    BindError::StatementNul(a),
+                    BindError::StatementNul(b),
+                ) => {
+                    assert!(a == b);
+                }
+                _ => panic!(),
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+// A large successful fixture is represented by its literal header,
+// a repeated byte run and the two result-format bytes.
+// The comparison still covers the complete output.
+
+fn repeated(
+    params: &[Option<&[u8]>],
+    cap: usize,
+    byte: u8,
+    count: usize,
+    want: Result<&[u8], BindError>,
+) {
+    match want {
+        Ok(head) => {
+            let mut expected = Vec::new();
+            expected.extend_from_bytes(head);
+            expected.extend_with_copies(byte, count);
+            expected.extend_from_bytes(b"\x00\x00");
+            check(b"", b"", params, cap, Ok(expected.as_slice()));
+        }
+        Err(e) => {
+            check(b"", b"", params, cap, Err(e));
+        }
+    }
+}
+
+// The count boundary uses NULL fields so that the length words
+// form one uniform run. The expected count word remains literal.
+
+fn many(
+    n: usize,
+    cap: usize,
+    want: Result<&[u8], BindError>,
+) {
+    assert!(n <= 65536);
+
+    let mut params: Vec<Option<&[u8]>> = Vec::new();
+    params.extend_with_copies(None, n);
+
+    repeated(params.as_slice(), cap, 255, 4 * n, want);
+}
+
+// The length boundary uses one present value.
+
+fn long_value(
+    n: usize,
+    cap: usize,
+    want: Result<&[u8], BindError>,
+) {
+    let mut bytes = Vec::new();
+    bytes.extend_with_copies(b'x', n);
+
+    repeated(&[Some(bytes.as_slice())], cap, b'x', n, want);
+}
+
+#[test]
+fn bind_catalog() {
+    // BEGIN VECTORS
+    check(b"", b"", &[], 12, Ok(b"B\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00"));
+    check(b"", b"", &[], 11, Err(BindError::TooLarge));
+    check(b"", b"", &[], 1, Err(BindError::TooLarge));
+    check(b"", b"q", &[None], 17, Ok(b"B\x00\x00\x00\x11\x00q\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00"));
+    check(b"", b"q", &[val(b"")], 17, Ok(b"B\x00\x00\x00\x11\x00q\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"));
+    check(b"xy", b"s", &[val(b"1"), None, val(b""), val(b"a\x00b")], 35, Ok(b"B\x00\x00\x00#xy\x00s\x00\x00\x00\x00\x04\x00\x00\x00\x011\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x03a\x00b\x00\x00"));
+    check(b"xy", b"s", &[val(b"1"), None, val(b""), val(b"a\x00b")], 34, Err(BindError::TooLarge));
+    check(b"p", b"", &[val(b"ab")], 19, Ok(b"B\x00\x00\x00\x13p\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02ab\x00\x00"));
+    check(b"", b"", &[val(b"ab")], 7, Err(BindError::TooLarge));
+    check(b"a\x00b\x00", b"\x00", &[], 30, Err(BindError::PortalNul(1)));
+    check(b"", b"xy\x00\x00", &[], 20, Err(BindError::StatementNul(2)));
+    check(b"\x00", b"", &[], 13, Err(BindError::PortalNul(0)));
+    check(b"p", b"\x00", &[], 14, Err(BindError::StatementNul(0)));
+    check(b"\x00", b"", &[], 12, Err(BindError::TooLarge));
+    many(65535, 262152, Ok(b"B\x00\x04\x00\x08\x00\x00\x00\x00\xff\xff"));
+    many(65535, 262151, Err(BindError::TooLarge));
+    many(65536, 1048576, Err(BindError::TooManyParams));
+    many(65536, 0, Err(BindError::TooManyParams));
+    long_value(256, 1048577, Ok(b"B\x00\x00\x01\x10\x00\x00\x00\x00\x00\x01\x00\x00\x01\x00"));
+    long_value(1048560, 1048577, Ok(b"B\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x0f\xff\xf0"));
+    long_value(1048561, 1048577, Err(BindError::TooLarge));
+    long_value(1048571, 1048577, Err(BindError::TooLarge));
+    // END VECTORS
+}

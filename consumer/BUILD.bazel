@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "consumer",
+    deps = [
+        "//pg_wire:pg_wire",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "consumer_test",
+    size = "small",
+    crate = ":consumer",
+)

@@ -1,0 +1,312 @@
+-- Independent grammar for successful RowDescription decoding.
+--
+-- The operational specification reads fixed offsets.
+-- The grammar below instead removes six consecutive words,
+-- interpreting each by the independent base-256 accumulator.
+--
+-- The field grammar fixes the entire sequence, including
+-- every name terminator and exhaustion after the count.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes
+from Rattle.pg_wire.specs.Safety use number, four_value
+from Rattle.pg_wire.specs.Row use word, full
+from Rattle.pg_wire.specs.CString use Cut, cut, cut_sound
+
+from Rattle.pg_wire.specs.Description use
+    Answer, Piece, Continue,
+    column, metadata, after_name, piece,
+    advance, walk, decode
+
+from Rattle.pg_wire.types use Column
+
+from RattleGenerated.Prelude use
+    List, [], Option, None, Some, Ok, Err,
+    drop, length, refl, take, true, ℕ,
+    ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.std.specs.System.Path.Parts use Lacks
+
+from native.List use
+    length-drop, length-take_of_le,
+    take-append-drop, drop-drop
+
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One word with an independently interpreted value
+
+abbrev pub raw : ℕ → ℕ
+raw n = n
+
+abbrev pub Strip :
+    {A : Type 0}
+    → ℕ → (ℕ → A) → A → Bytes → Bytes → Type 0
+
+Strip k convert value xs ys =
+    (h : Bytes)
+    × (length h ≡ k)
+    × (xs ≡ h ++ ys)
+    × (convert (number 0 h) ≡ value)
+
+two_value :
+    (h : Bytes)
+    → length h ≡ 2
+    → number 0 h ≡ of_big_endian h
+
+two_value [] e = absurd (omega only e)
+two_value [ _ ] e = absurd (omega only e)
+two_value [ a, b ] _ = omega only
+two_value (_ ∷ _ ∷ _ ∷ _) e = absurd (omega only e)
+
+strip :
+    {A : Type 0}
+    → (k i : ℕ) (convert : ℕ → A) (xs : Bytes)
+    → ((h : Bytes) → length h ≡ k
+        → number 0 h ≡ of_big_endian h)
+    → i + k ≤ length xs
+    → Strip k convert
+        (convert (word k (drop i xs)))
+        (drop i xs)
+        (drop (i + k) xs)
+
+strip k i convert xs read fits =
+    let ys = drop i xs in
+    let h = take k ys in
+
+    let width : length h ≡ k =
+        length-take_of_le k ys
+            (omega only (fits, length-drop i xs)) in
+
+    (h,
+     width,
+     sym (take-append-drop k ys)
+        ∙ ap (λ rest. h ++ rest) (drop-drop k i xs),
+     ap convert (read h width))
+
+-- ---- Metadata grammar
+
+-- The intermediate suffixes witness six adjacent words.
+-- Every word is consumed exactly once, in protocol order.
+
+abbrev pub Metadata :
+    Column → Bytes → Bytes → Type 0
+
+Metadata c xs rest =
+    (a : Bytes)
+    × (b : Bytes)
+    × (d : Bytes)
+    × (e : Bytes)
+    × (f : Bytes)
+    × Strip 4 raw c.table_oid xs a
+    × Strip 2 (signed 16) c.attribute a b
+    × Strip 4 raw c.type_oid b d
+    × Strip 2 (signed 16) c.type_size d e
+    × Strip 4 (signed 32) c.modifier e f
+    × Strip 2 raw c.format f rest
+    × (c.format ≤ 1)
+
+metadata_layout :
+    (label xs : Bytes)
+    → 18 ≤ length xs
+    → (column label xs).format ≤ 1
+    → Metadata (column label xs) xs (drop 18 xs)
+
+metadata_layout label xs bound format_ok =
+    (drop 4 xs,
+     drop 6 xs,
+     drop 10 xs,
+     drop 12 xs,
+     drop 16 xs,
+     strip 4 0 raw xs four_value (omega only bound),
+     strip 2 4 (signed 16) xs two_value (omega only bound),
+     strip 4 6 raw xs four_value (omega only bound),
+     strip 2 10 (signed 16) xs two_value (omega only bound),
+     strip 4 12 (signed 32) xs four_value (omega only bound),
+     strip 2 16 raw xs two_value (omega only bound),
+     format_ok)
+
+-- ---- One complete field
+
+abbrev pub One :
+    Bytes → Column × Bytes → Type 0
+
+One xs q =
+    (meta : Bytes)
+    × Lacks 0 q.0.name.now
+    × (xs ≡ q.0.name.now ++ (0 ∷ meta))
+    × Metadata q.0 meta q.1
+
+after_sound :
+    (total : ℕ) (xs : Bytes)
+    (split : Option (Bytes × Bytes))
+    (q : Column × Bytes)
+    → Cut xs split
+    → after_name total xs split ≡ Ok q
+    → One xs q
+
+after_sound _ _ None _ _ e =
+    absurd (cc only e)
+
+after_sound total xs (Some p) q shape e =
+    let c = column p.0 p.1 in
+    let actual : Column × Bytes = (c, drop 18 p.1) in
+
+    let ok : metadata total p.0 p.1 ≡ Ok q = e in
+
+    let enough : 18 ≤ length p.1 =
+        grind only ok in
+
+    let supported : c.format ≤ 1 =
+        grind only ok in
+
+    let same : actual ≡ q =
+        grind only ok in
+
+    let layout : One xs actual =
+        (p.1,
+         shape.1,
+         shape.0,
+         metadata_layout p.0 p.1 enough supported) in
+
+    subst (One xs) same layout
+
+piece_sound :
+    (total : ℕ) (xs : Bytes) (q : Column × Bytes)
+    → piece total xs ≡ Ok q
+    → One xs q
+
+piece_sound total xs q ok =
+    after_sound total xs (cut xs) q (cut_sound xs) ok
+
+-- ---- Complete list of fields
+
+abbrev pub Columns :
+    List Column → Bytes → Type 0
+
+Columns [] xs = xs ≡ []
+
+Columns (c ∷ cs) xs =
+    (rest : Bytes)
+    × One xs (c, rest)
+    × Columns cs rest
+
+abbrev pub Description :
+    List Column → Bytes → Type 0
+
+Description cs xs =
+    (rest : Bytes)
+    × Strip 2 raw (length cs) xs rest
+    × Columns cs rest
+
+-- ---- Remaining fields and accumulated output
+
+abbrev Collected :
+    ℕ → Bytes → List Column → List Column → Type 0
+
+Collected n xs acc answer =
+    (tail : List Column)
+    × (length tail ≡ n)
+    × (answer ≡ acc ++ tail)
+    × Columns tail xs
+
+abbrev Sound : ℕ → Continue → Type 0
+
+Sound n next =
+    (ys : Bytes) (more answer : List Column)
+    → next ys more ≡ Ok answer
+    → Collected n ys more answer
+
+advance_sound :
+    (n total : ℕ) (next : Continue)
+    → Sound n next
+    → (xs : Bytes) (acc answer : List Column)
+    → (candidate : Piece)
+    → piece total xs ≡ candidate
+    → advance next acc candidate ≡ Ok answer
+    → Collected (suc n) xs acc answer
+
+advance_sound _ _ _ _ _ _ _ (Err _) _ e =
+    absurd (cc only e)
+
+advance_sound n total next ih xs acc answer (Ok q) parsed e =
+    let tail = ih q.1 (acc ++ [ q.0 ]) answer e in
+
+    (q.0 ∷ tail.0,
+     ap suc tail.1,
+     tail.2 ∙ append_assoc acc [ q.0 ] tail.0,
+     (q.1,
+      piece_sound total xs q parsed,
+      tail.3))
+
+walk_sound :
+    (n total : ℕ) (xs : Bytes)
+    (acc answer : List Column)
+    → walk n total xs acc ≡ Ok answer
+    → Collected n xs acc answer
+
+walk_sound zero total [] acc answer e =
+    let same : acc ≡ answer = cc only e in
+    ([],
+     refl,
+     sym same ∙ sym (append-nil acc),
+     refl)
+
+walk_sound zero total (_ ∷ _) acc answer e =
+    absurd (grind only e)
+
+walk_sound (suc n) total xs acc answer e =
+    advance_sound n total
+        (λ ys more. walk n total ys more)
+        (λ ys more result ok.
+            walk_sound n total ys more result ok)
+        xs acc answer (piece total xs) refl e
+
+-- ---- Public soundness
+
+pub decode_sound :
+    (limit : ℕ) (xs : Bytes) (cs : List Column)
+    → decode limit xs ≡ Ok cs
+    → (length xs ≤ 1048576)
+      × (length cs ≤ limit)
+      × (length cs ≤ 65535)
+      × Description cs xs
+
+decode_sound limit xs cs e =
+    let n = word 2 xs in
+    let ys = drop 2 xs in
+
+    let header : full 2 xs ≡ true =
+        grind only e in
+
+    let enough : 2 ≤ length xs =
+        grind only header in
+
+    let ok : walk n (length xs) ys [] ≡ Ok cs =
+        grind only e in
+
+    let parts =
+        walk_sound n (length xs) ys [] cs ok in
+
+    let same : cs ≡ parts.0 = parts.2 in
+
+    let count : length cs ≡ n =
+        ap (λ (qs : List Column). length qs) same
+        ∙ parts.1 in
+
+    let prefix : Strip 2 raw n xs ys =
+        strip 2 0 raw xs two_value (omega only enough) in
+
+    let actual : Strip 2 raw (length cs) xs ys =
+        subst (λ k. Strip 2 raw k xs ys) (sym count) prefix in
+
+    let suffix : Columns cs ys =
+        subst (λ qs. Columns qs ys) (sym same) parts.3 in
+
+    (grind only e,
+     grind only (e, count),
+     grind only (e, count),
+     (ys, actual, suffix))

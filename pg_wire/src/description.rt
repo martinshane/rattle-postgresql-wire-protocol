@@ -1,0 +1,162 @@
+//! PostgreSQL RowDescription body decoding.
+//!
+//! Field names borrow the original body. The following fixed-width
+//! metadata is decoded into typed scalar values.
+//!
+//! Negative attribute numbers, type sizes and modifiers retain
+//! their signed interpretation.
+
+use crate::{BackendError, Column, MAX_MESSAGE};
+use crate::{cstring, row};
+use core::slice::copy_chunk_at;
+ghost { from Rattle.pg_wire.specs.Description use column, piece, walk, decode };
+
+/// Read the fixed-width metadata following a field name.
+///
+/// The format word is validated by read_column.
+#[total]
+fn load<'a>(
+    label: &'a [u8],
+    bytes: &[u8],
+) -> Column<'a>
+    requires {
+        18 ≤ length bytes.now
+    }
+    ensures {
+        result ≡ column label.now bytes.now
+    }
+{
+    let table_oid = u32::from_be_bytes(copy_chunk_at(bytes, 0));
+    let attribute = i16::from_be_bytes(copy_chunk_at(bytes, 4));
+    let type_oid = u32::from_be_bytes(copy_chunk_at(bytes, 6));
+    let type_size = i16::from_be_bytes(copy_chunk_at(bytes, 10));
+    let modifier = i32::from_be_bytes(copy_chunk_at(bytes, 12));
+    let format = u16::from_be_bytes(copy_chunk_at(bytes, 16));
+
+    Column {
+        name: label,
+        table_oid,
+        attribute,
+        type_oid,
+        type_size,
+        modifier,
+        format,
+    }
+}
+
+/// Decode exactly one name and metadata sequence.
+///
+/// The error offsets identify the start of the name, the
+/// fixed metadata or the format word, as appropriate.
+#[total]
+fn read_column<'a>(
+    input: &'a [u8],
+    total: usize,
+) -> Result<(Column<'a>, &'a [u8]), BackendError>
+    requires {
+        length input.now ≤ total
+    }
+    ensures {
+        elim result [
+          | Ok p ↦
+              (piece total input.now ≡ Ok (p.0, p.1.now))
+              × (length p.1.now ≤ length input.now)
+          | Err e ↦ piece total input.now ≡ Err e
+        ]
+    }
+{
+    let Some((label, meta)) = cstring::cut(input) else {
+        return Err(BackendError::Unterminated(total - input.len()));
+    };
+
+    if meta.len() < 18 {
+        return Err(BackendError::ShortMetadata(total - meta.len()));
+    }
+
+    let item = load(label, meta);
+
+    if item.format > 1 {
+        return Err(BackendError::BadFormat(total - (meta.len() - 16)));
+    }
+
+    Ok((item, meta.split_at(18).1))
+}
+
+/// The remaining count decreases after every complete field.
+/// Success requires exhausting the supplied metadata bytes.
+#[total]
+fn collect<'a>(
+    input: &'a [u8],
+    count: usize,
+    total: usize,
+) -> Result<Vec<Column<'a>>, BackendError>
+    requires {
+        length input.now ≤ total
+    }
+    ensures {
+        result ≡ walk count total input.now []
+    }
+{
+    let mut out = Vec::new();
+    let mut rest = input;
+    let mut left = count;
+
+    'columns: loop {
+        if left == 0 {
+            if rest.len() != 0 {
+                return Err(BackendError::ExtraBytes(total - rest.len()));
+            }
+
+            return Ok(out);
+        }
+
+        let (item, later) = match read_column(rest, total) {
+            Ok(pair) => pair,
+            Err(e) => return Err(e),
+        };
+
+        out.push(item);
+        rest = later;
+        left -= 1;
+    }
+}
+
+/// Decode one complete backend RowDescription body.
+///
+/// The caller selects tag T and isolates the body with frame().
+/// max_columns is inclusive. The two-byte count independently
+/// limits the result to at most 65535 columns.
+///
+/// A zero field count is valid only with an empty suffix.
+/// Supported format words are zero for text and one for binary.
+///
+/// Every present name borrows the original input up to its first
+/// terminating zero. Metadata words following that delimiter may
+/// contain arbitrary zero bytes.
+///
+/// Describing a binary result does not decode its value payload.
+#[total]
+pub fn row_description<'a>(
+    body: &'a [u8],
+    max_columns: usize,
+) -> Result<Vec<Column<'a>>, BackendError>
+    ensures {
+        result ≡ decode max_columns body.now
+    }
+{
+    if body.len() > MAX_MESSAGE {
+        return Err(BackendError::BodyTooLarge(MAX_MESSAGE));
+    }
+
+    if body.len() < 2 {
+        return Err(BackendError::MissingCount(0));
+    }
+
+    let count = row::count_word(body) as usize;
+
+    if count > max_columns {
+        return Err(BackendError::TooManyFields(0));
+    }
+
+    collect(body.split_at(2).1, count, body.len())
+}

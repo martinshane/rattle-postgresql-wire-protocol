@@ -1,0 +1,106 @@
+//! Bounded, single-request interoperability CLI.
+//!
+//! Descriptor 0 supplies one selector followed by its optional payload.
+//! Discard stdout on failure: a failed write may leave a partial result.
+//!
+//! Exit codes
+//!   0  accepted request
+//!   1  system call failure
+//!   2  refused request or exceeded budget
+//!
+//! The successful-write trace is exercised by tests/interop.py.
+//! The IO contract here establishes panic freedom. It does not
+//! establish a relational theorem about the complete IO transcript.
+
+#![targets("x86_64-linux")]
+
+mod report;
+mod request;
+
+use std::io;
+
+/// Includes the selector. One additional probe byte detects overflow.
+#[total]
+fn input_ok(n: usize) -> bool
+    ensures {
+        result ≡ leb n 65536
+    }
+{
+    n <= 65536
+}
+
+/// Room for hexadecimal expansion of the largest accepted payload.
+#[total]
+fn output_ok(n: usize) -> bool
+    ensures {
+        result ≡ leb n 131072
+    }
+{
+    n <= 131072
+}
+
+#[total]
+fn dispatch(raw: &[u8]) -> Option<Vec<u8>> {
+    let (op, rest) = raw.split_first()?;
+
+    if *op == b'h' {
+        let mut out = Vec::new();
+        report::hex(rest, &mut out);
+        return Some(out);
+    }
+
+    if *op == b'r' {
+        return report::decode(rest);
+    }
+
+    if *op == b'w' {
+        return report::empty_ready(rest);
+    }
+
+    if *op == b'2' || *op == b'4' || *op == b'8' {
+        return request::number(*op, rest);
+    }
+
+    if rest.len() != 0 {
+        return None;
+    }
+
+    request::fixed(*op)
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut buffer = Vec::zeroed(65537);
+    let mut filled = 0;
+
+    'fill: loop {
+        if !input_ok(filled) {
+            return 2;
+        }
+
+        let Ok(count) = io::read(0, &mut buffer[filled..]) else {
+            return 1;
+        };
+
+        if count == 0 {
+            let raw = buffer.as_slice().split_at(filled).0;
+
+            let Some(out) = dispatch(raw) else {
+                return 2;
+            };
+
+            if !output_ok(out.len()) {
+                return 2;
+            }
+
+            return match io::write_all(1, out.as_slice()) {
+                Ok(_) => 0,
+                Err(_) => 1,
+            };
+        }
+
+        filled += count;
+    }
+}

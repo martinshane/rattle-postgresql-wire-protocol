@@ -1,0 +1,75 @@
+name: Check PostgreSQL wire contracts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pgwire-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    env:
+      IMAGE: ghcr.io/martinshane/rattle-toolchain@sha256:31c9d8ccd5b2340cdeeaab08a767a8aa426a063632bd0c123c2c7d358234e137
+      PG: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check runner capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          grep -qm1 avx2 /proc/cpuinfo
+          grep MemTotal /proc/meminfo
+          test "$(uname -m)" = x86_64
+
+      - name: Prepare the ephemeral GitHub runner for cold proofs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          # A full recheck can exceed the RAM of the smaller Linux runners.
+          if (( $(awk '/^(MemTotal|SwapTotal):/ {sum += $2} END {print sum}' /proc/meminfo) < 15000000 )); then
+            swap=$(sudo mktemp /pgwire-swap.XXXXXXXX)
+            sudo dd if=/dev/zero of="$swap" bs=1M count=10240 status=none
+            sudo mkswap "$swap"
+            sudo swapon "$swap"
+          fi
+          free -h
+          df -h /
+
+      - name: Pull the pinned compiler and database images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker pull "$PG"
+
+      - name: Recheck proofs, run both test suites and test PostgreSQL 18.7
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Bazel needs network access to resolve dependencies on a fresh machine.
+          box=$(docker run --init -d --platform linux/amd64 --pull=never \
+            -w /opt/site "$IMAGE" sleep 18000)
+          trap 'docker rm -f "$box" >/dev/null' EXIT
+          git archive HEAD | docker exec -i "$box" tar -xf -
+          docker exec "$box" bash scripts/check.sh project
+          python3 -IB tests/interop.py live --box "$box"
+          docker exec "$box" bash scripts/check.sh downstream

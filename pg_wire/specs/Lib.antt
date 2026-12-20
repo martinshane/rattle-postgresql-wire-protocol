@@ -1,0 +1,143 @@
+-- Public functional contracts for PostgreSQL protocol 3.0.
+--
+-- A byte slice is represented by the list of its byte values.
+-- All lengths and intermediate sums are mathematical naturals.
+--
+-- Safety.antt gives a separate grammar for a complete tagged message.
+
+pub mod Safety
+pub mod Bind
+pub mod BindSafety
+pub mod Row
+pub mod RowSafety
+pub mod CString
+pub mod Control
+pub mod Diagnostic
+pub mod DiagnosticSafety
+pub mod Description
+pub mod DescriptionSafety
+pub mod Frontend
+pub mod FrontendSafety
+pub mod Scalar
+pub mod ScalarSafety
+pub mod Typed
+pub mod TypedSafety
+
+from RattleGenerated.Prelude use
+    Bool, List, [], Option, None, Some, Result, Ok, Err,
+    cond, drop, false, leb, length, ltb, take, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.pg_wire.types use
+    Scan, Need, Bad, Whole,
+    EncodeError, TooLong, EmbeddedNul
+
+from Rattle.core.specs.Numbers.Bits use
+    big_endian, of_big_endian
+
+from Rattle.core.specs.Text.Bytes use IsFirstPlace
+from RattleOwnership.References use RefValue
+from native.List use get_elem?
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- ---- Bounds
+
+-- The length includes the four-byte length field and excludes the tag.
+abbrev pub fits : ℕ → ℕ → Bool
+fits cap n = leb n cap && leb n 1048576
+
+abbrev pub valid : ℕ → ℕ → Bool
+valid cap n = leb 4 n && fits cap n
+
+-- ---- Tagged messages
+
+abbrev pub header : Bytes → Bytes
+header xs = take 4 (drop 1 xs)
+
+abbrev pub declared : Bytes → ℕ
+declared xs = of_big_endian (header xs)
+
+-- A positive shortfall is required. Natural subtraction therefore
+-- cannot certify Need for a complete first message.
+--
+-- Before five bytes, the shortfall refers only to the header.
+-- After five bytes, it refers to the entire declared message.
+--
+-- Whole records the exact exclusive end, even if another message
+-- follows immediately.
+
+abbrev pub Scanned : ℕ → Bytes → Scan → Type 0
+
+Scanned cap xs (Need k) =
+    (0 < k)
+    × (k ≡ cond (ltb (length xs) 5)
+        (5 - length xs)
+        (declared xs + 1 - length xs))
+    × ((ltb (length xs) 5 || valid cap (declared xs)) ≡ true)
+
+Scanned cap xs Bad =
+    (5 ≤ length xs)
+    × (valid cap (declared xs) ≡ false)
+
+Scanned cap xs (Whole tag stop) =
+    (5 ≤ length xs)
+    × (get_elem? xs 0 ≡ Some tag)
+    × (4 ≤ declared xs)
+    × (declared xs ≤ cap)
+    × (declared xs ≤ 1048576)
+    × (stop ≡ declared xs + 1)
+    × (stop ≤ length xs)
+
+-- ---- Query
+
+-- Size refusal has priority. A reported embedded NUL is the first one.
+--
+-- The accepted String includes exactly one added terminating zero.
+-- The caller is responsible for the negotiated character encoding.
+
+abbrev pub Query :
+    ℕ → Bytes → Result Bytes EncodeError → Type 0
+
+Query cap sql (Err TooLong) =
+    fits cap (length sql + 5) ≡ false
+
+Query cap sql (Err (EmbeddedNul i)) =
+    (fits cap (length sql + 5) ≡ true)
+    × IsFirstPlace sql 0 0 (Some i)
+
+Query cap sql (Ok wire) =
+    (length sql + 5 ≤ cap)
+    × (length sql + 5 ≤ 1048576)
+    × IsFirstPlace sql 0 0 None
+    × (wire ≡ 81 ∷ (big_endian 4 (length sql + 5) ++ (sql ++ [ 0 ])))
+
+-- ---- Borrowed nullable value blocks
+
+-- The reference inside Some retains its own byte-list model.
+
+abbrev pub Param : Type 0
+Param = Option (RefValue Bytes)
+
+abbrev pub payload : Param → ℕ
+payload None = 0
+payload (Some bytes) = length bytes.now
+
+-- The contribution of the fields alone, excluding the count.
+-- Each field includes its length word, including NULL fields.
+
+abbrev pub fields : List Param → ℕ
+fields [] = 0
+fields (p ∷ ps) = 4 + payload p + fields ps
+
+-- The mathematical result is determined from the complete input.
+-- An implementation may reject as soon as a prefix exceeds a bound.
+
+abbrev pub measured : ℕ → List Param → Option ℕ
+measured cap ps =
+    let n = 2 + fields ps in
+    cond (leb (length ps) 65535 && fits cap n)
+        (Some n)
+        None

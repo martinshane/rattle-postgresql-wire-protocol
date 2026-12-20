@@ -1,0 +1,12 @@
+Rattle PostgreSQL Wire Protocol
+Copyright (C) 2026 Shane Martin
+
+The source in this repository is offered under the BSD Zero Clause License
+(0BSD). This includes the PostgreSQL adaptations of the author's own byte
+scanner and proofs in pg_wire/src/cstring.rt and pg_wire/proofs/CString.antt.
+The earlier versions in martinshane/rattle-https-tls (response) and
+martinshane/rattle-web (http) remain available there under Apache-2.0.
+
+The Rattle toolchain, PostgreSQL and optional Fang comparison sources are
+separate inputs, not distributed in this source tree. Their own licenses
+apply to them. This project is independent of Anthropic and PostgreSQL.

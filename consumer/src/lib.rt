@@ -1,0 +1,196 @@
+//! A downstream consumer of the public pg_wire API.
+//!
+//! This package has no socket, authentication or database dependency.
+//! request builds one complete extended-query sequence.
+//! decode consumes one complete synthetic success response.
+//!
+//! The decoder requires two present text columns of the expected
+//! types, exactly one row, the expected command and an idle backend.
+//! Other response shapes are outside this example's contract.
+
+#![targets("x86_64-linux")]
+
+use pg_wire::{Ack, DEFAULT_CAP, ObjectKind, Parameter, Scan, Transaction};
+use pg_wire::{parameters, views};
+use pg_wire::{parse, bind, describe, execute, sync};
+use pg_wire::{frame, acknowledgement, row_description, data_row};
+use pg_wire::{command_complete, ready_for_query, read_i64, read_bool};
+
+/// Build Parse, Bind, Describe portal, Execute and Sync.
+///
+/// The parameter types and text values originate in the same list.
+#[total]
+pub fn request() -> Option<Vec<u8>> {
+    let input = [
+        Parameter::Int8(i64::MIN),
+        Parameter::Bool(true),
+    ];
+
+    let (ids, storage) = parameters(&input)?;
+    let values = views(storage.as_slice());
+
+    let mut out = Vec::new();
+
+    parse(
+        b"",
+        b"SELECT $1 AS n, $2 AS b",
+        ids.as_slice(),
+        DEFAULT_CAP,
+        &mut out,
+    ).ok()?;
+
+    bind(
+        b"",
+        b"",
+        values.as_slice(),
+        DEFAULT_CAP,
+        &mut out,
+    ).ok()?;
+
+    describe(
+        ObjectKind::Portal,
+        b"",
+        DEFAULT_CAP,
+        &mut out,
+    ).ok()?;
+
+    execute(b"", 0, DEFAULT_CAP, &mut out).ok()?;
+    sync(DEFAULT_CAP, &mut out).ok()?;
+
+    Some(out)
+}
+
+/// Isolate the next expected tagged body without copying.
+#[total]
+fn next_body<'a>(
+    stream: &'a [u8],
+    expected: u8,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let Scan::Whole(tag, end) = frame(stream, DEFAULT_CAP) else {
+        return None;
+    };
+
+    if tag != expected {
+        return None;
+    }
+
+    if end > stream.len() {
+        return None;
+    }
+
+    let (packet, rest) = stream.split_at(end);
+
+    if packet.len() < 5 {
+        return None;
+    }
+
+    Some((packet.split_at(5).1, rest))
+}
+
+/// Consume the entire response and return typed values.
+///
+/// A NULL field, binary column, unexpected OID, wrong message order,
+/// incomplete packet or trailing response causes refusal.
+#[total]
+pub fn decode(stream: &[u8]) -> Option<(i64, bool)> {
+    let (one, a) = next_body(stream, b'1')?;
+
+    let Ok(Ack::ParseComplete) = acknowledgement(b'1', one) else {
+        return None;
+    };
+
+    let (two, b) = next_body(a, b'2')?;
+
+    let Ok(Ack::BindComplete) = acknowledgement(b'2', two) else {
+        return None;
+    };
+
+    let (meta, c) = next_body(b, b'T')?;
+    let columns = row_description(meta, 2).ok()?;
+    let cols = columns.as_slice();
+
+    if cols.len() != 2 {
+        return None;
+    }
+
+    if cols[0].type_oid != 20 || cols[0].format != 0 {
+        return None;
+    }
+
+    if cols[1].type_oid != 16 || cols[1].format != 0 {
+        return None;
+    }
+
+    let (body, d) = next_body(c, b'D')?;
+    let row = data_row(body, 2).ok()?;
+    let values = row.as_slice();
+
+    if values.len() != 2 {
+        return None;
+    }
+
+    let x = values[0]?;
+    let y = values[1]?;
+
+    let n = read_i64(x)?;
+    let flag = read_bool(y)?;
+
+    let (done, e) = next_body(d, b'C')?;
+    let tag = command_complete(done).ok()?;
+    let expected: &[u8] = b"SELECT 1";
+
+    if tag != expected {
+        return None;
+    }
+
+    let (status, rest) = next_body(e, b'Z')?;
+
+    let Ok(Transaction::Idle) = ready_for_query(status) else {
+        return None;
+    };
+
+    if rest.len() != 0 {
+        return None;
+    }
+
+    Some((n, flag))
+}
+
+#[test]
+fn extended_query() {
+    // BEGIN VECTORS
+    let expected: &[u8] = b"P\x00\x00\x00'\x00SELECT $1 AS n, $2 AS b\x00\x00\x02\x00\x00\x00\x14\x00\x00\x00\x10B\x00\x00\x00)\x00\x00\x00\x00\x00\x02\x00\x00\x00\x14-9223372036854775808\x00\x00\x00\x01t\x00\x00D\x00\x00\x00\x06P\x00E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
+    let reply: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04T\x00\x00\x00.\x00\x02n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x00b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x00D\x00\x00\x00#\x00\x02\x00\x00\x00\x14-9223372036854775808\x00\x00\x00\x01tC\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
+    // END VECTORS
+
+    let Some(out) = request() else {
+        panic!();
+    };
+
+    assert!(out.as_slice() == expected);
+
+    let Some((n, flag)) = decode(reply) else {
+        panic!();
+    };
+
+    assert!(n == i64::MIN);
+    assert!(flag);
+
+    // Incomplete final message.
+    assert!(reply.len() > 0);
+    let short = reply.split_at(reply.len() - 1).0;
+    assert!(decode(short).is_none());
+
+    // An otherwise valid response followed by an extra byte.
+    let mut extra = Vec::new();
+    extra.extend_from_bytes(reply);
+    extra.push(0);
+    assert!(decode(extra.as_slice()).is_none());
+
+    // The first message must be ParseComplete.
+    assert!(reply.len() >= 5);
+    assert!(decode(reply.split_at(5).1).is_none());
+
+    // A complete frontend stream is not a backend response.
+    assert!(decode(expected).is_none());
+}

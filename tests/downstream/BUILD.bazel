@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "probe",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_pgwire//pg_wire:pg_wire",
+    ],
+)

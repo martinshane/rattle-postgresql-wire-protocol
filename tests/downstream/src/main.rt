@@ -1,0 +1,38 @@
+//! External consumer of the public integer wire theorem.
+//!
+//! No private pg_wire proof module is available to this package.
+
+#![targets("x86_64-linux")]
+
+use pg_wire::{integer_text, read_i64};
+
+/// Every signed 64-bit value survives the public text conversion.
+#[total]
+fn replay(n: i64) -> Option<i64>
+    ensures {
+        result ≡ Some n
+    }
+{
+    read_i64(integer_text(n).as_bytes())
+}
+
+#[total]
+fn main() -> u8 {
+    let Some(low) = replay(i64::MIN) else {
+        return 1;
+    };
+
+    if low != i64::MIN {
+        return 2;
+    }
+
+    let Some(high) = replay(i64::MAX) else {
+        return 3;
+    };
+
+    if high != i64::MAX {
+        return 4;
+    }
+
+    0
+}

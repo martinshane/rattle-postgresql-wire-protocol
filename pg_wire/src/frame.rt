@@ -1,0 +1,50 @@
+//! Allocation-free inspection of one tagged protocol 3.0 message.
+
+use crate::{MAX_MESSAGE, Scan};
+use core::slice::copy_chunk_at;
+
+/// Inspect the first message without consuming the input.
+///
+/// A short header always yields Need, including when cap is below four.
+/// Once the header is available, an invalid length takes precedence
+/// over an incomplete body.
+///
+/// The unsigned representation is decoded first. Every permitted
+/// length is positive and fits the protocol's signed Int32.
+///
+/// Whole returns an exclusive offset, including the tag. Additional
+/// messages already present in the input remain untouched.
+#[total]
+pub fn frame(input: &[u8], cap: usize) -> Scan
+    ensures {
+        specs.Scanned cap input.now result
+    }
+{
+    let have = input.len();
+
+    if have < 5 {
+        return Scan::Need(5 - have);
+    }
+
+    let n = u32::from_be_bytes(copy_chunk_at(input, 1)) as usize;
+
+    if n < 4 {
+        return Scan::Bad;
+    }
+
+    if n > cap {
+        return Scan::Bad;
+    }
+
+    if n > MAX_MESSAGE {
+        return Scan::Bad;
+    }
+
+    let end = n + 1;
+
+    if have < end {
+        return Scan::Need(end - have);
+    }
+
+    Scan::Whole(input[0], end)
+}

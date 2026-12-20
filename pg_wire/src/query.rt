@@ -1,0 +1,48 @@
+//! Exact serialization of a simple Query message.
+
+use crate::{EncodeError, MAX_MESSAGE};
+use core::slice::words::find_byte;
+
+/// Encode SQL bytes as one protocol 3.0 Query message.
+///
+/// The caller supplies bytes in the negotiated client encoding.
+/// This function checks the wire String delimiter and the message
+/// length. It does not validate SQL syntax or character encoding.
+///
+/// Length refusal precedes NUL detection. All refusal paths precede
+/// allocation of the output vector.
+///
+/// The declared length is four length bytes, the SQL bytes and one
+/// terminating NUL. The tag occupies one further byte.
+#[total]
+pub fn query(sql: &[u8], cap: usize) -> Result<Vec<u8>, EncodeError>
+    ensures {
+        specs.Query cap sql.now result
+    }
+{
+    let n = sql.len() as u128 + 5;
+
+    if n > cap as u128 {
+        return Err(EncodeError::TooLong);
+    }
+
+    if n > MAX_MESSAGE as u128 {
+        return Err(EncodeError::TooLong);
+    }
+
+    if let Some(i) = find_byte(0, sql) {
+        return Err(EncodeError::EmbeddedNul(i));
+    }
+
+    let mut out = Vec::with_capacity(n as usize + 1);
+
+    out.push(b'Q');
+
+    let word = (n as u32).to_be_bytes();
+    out.extend_from_bytes(&word);
+
+    out.extend_from_bytes(sql);
+    out.push(0);
+
+    Ok(out)
+}

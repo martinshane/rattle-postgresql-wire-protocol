@@ -1,0 +1,53 @@
+-- The CLI's report alphabet and exact byte expansion.
+--
+-- The inverse recognizer is deliberately written in terms of the
+-- two ASCII intervals. It does not call the encoder or use its
+-- offset calculation to decide whether an input is legal.
+
+from RattleGenerated.Prelude use
+    Bool, Option, None, Some, [],
+    cond, eqb, leb, length, ltb, refl, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌,
+    ◌++◌, ◌∷◌, ◌≡◌, ◌<◌
+
+from Rattle.pg_wire.specs use Bytes
+
+abbrev pub digit : ℕ → ℕ
+digit n = cond (ltb n 10) (48 + n) (87 + n)
+
+abbrev pub pair : ℕ → Bytes
+pair b = [ digit (b / 16), digit (b % 16) ]
+
+abbrev pub spelled : Bytes → Bytes
+spelled [] = []
+spelled (b ∷ bs) = pair b ++ spelled bs
+
+abbrev pub supported : ℕ → Bool
+supported oid =
+    eqb oid 16 || eqb oid 20 || eqb oid 21
+    || eqb oid 23 || eqb oid 25
+
+-- Independent lowercase ASCII digit recognizer.
+
+abbrev pub read_digit : ℕ → Option ℕ
+read_digit b =
+    cond (leb 48 b && leb b 57)
+        (Some (b - 48))
+        (cond (leb 97 b && leb b 102)
+            (Some (b - 87))
+            None)
+
+pub digit_back :
+    (n : ℕ) → n < 16 → read_digit (digit n) ≡ Some n
+
+digit_back n small = grind only small
+
+-- Expansion has a mathematical size independent of the values.
+
+pub spelled_size :
+    (xs : Bytes) → length (spelled xs) ≡ 2 * length xs
+
+spelled_size [] = refl
+spelled_size (b ∷ bs) =
+    let ih = spelled_size bs in
+    omega only ih

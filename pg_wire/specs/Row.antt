@@ -1,0 +1,187 @@
+-- Executable specification of a PostgreSQL 3.0 DataRow body.
+--
+-- A successful answer contains borrowed nullable byte strings.
+-- A refusal identifies both the error and its body-relative offset.
+--
+-- The input excludes the tag and the four-byte message length.
+-- The standalone body ceiling agrees with measured in specs/Lib.
+--
+-- RowSafety establishes both directions of the correspondence
+-- with Bind.block and the independent BindSafety.ValueBlock grammar.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes, Param
+
+from Rattle.pg_wire.types use
+    RowError, BodyLimit, ShortCount, ColumnLimit,
+    ShortLength, NegativeLength, ShortValue, Trailing
+
+from RattleGenerated.Prelude use
+    Bool, List, [], None, Some, Result, Ok, Err,
+    cond, drop, eqb, false, leb, length, ltb, refl, take, true, ℕ,
+    ◌&&◌, ◌-◌, ◌++◌, ◌∷◌, ◌≡◌
+
+from Rattle.core.specs.Numbers.Bits use
+    big_endian, of_big_endian
+
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+
+from RattleOwnership.References use RefValue
+from std.Path use sym
+
+-- ---- Result models
+
+abbrev pub Answer : Type 0
+Answer = Result (List Param) RowError
+
+abbrev pub Piece : Type 0
+Piece = Result (Param × Bytes) RowError
+
+abbrev pub borrowed : Bytes → Param
+borrowed xs =
+    let b : RefValue Bytes = record { now = xs } in
+    Some b
+
+-- ---- Fixed-width words
+
+-- The mathematical byte model is a List of naturals.
+--
+-- Require the consumed digits to equal the canonical encoding
+-- of their decoded value. This also gives an exact reconstruction
+-- theorem for successful mathematical inputs.
+--
+-- On actual u8 slices this check follows from from_be_bytes'
+-- reverse equality. The implementation needs no second comparison.
+
+abbrev pub null_code : ℕ
+null_code = 4294967295
+
+abbrev pub word : ℕ → Bytes → ℕ
+word k xs = of_big_endian (take k xs)
+
+abbrev pub full : ℕ → Bytes → Bool
+full k xs =
+    leb k (length xs)
+    && text_eq (take k xs) (big_endian k (word k xs))
+
+pub header_equal :
+    (h rebuilt : Bytes)
+    → rebuilt ≡ h
+    → text_eq h rebuilt ≡ true
+
+header_equal h rebuilt e =
+    (text_eq-eq h rebuilt).1 (sym e)
+
+-- ---- One nullable field
+
+-- The offset is the start of its four-byte length word.
+--
+-- For a present field, n is interpreted as a nonnegative
+-- signed Int32. Only the all-ones word denotes NULL.
+--
+-- The remaining bytes belong to subsequent columns.
+
+abbrev pub interpret : Bool → ℕ → ℕ → Bytes → Piece
+
+interpret true _ _ ys =
+    Ok (None, ys)
+
+interpret false pos n ys =
+    cond (ltb n 2147483648)
+        (cond (leb n (length ys))
+            (Ok (borrowed (take n ys), drop n ys))
+            (Err (ShortValue pos)))
+        (Err (NegativeLength pos))
+
+abbrev pub unpack : ℕ → ℕ → Bytes → Piece
+unpack pos n ys =
+    interpret (eqb n null_code) pos n ys
+
+abbrev pub piece : ℕ → Bytes → Piece
+piece pos xs =
+    cond (full 4 xs)
+        (unpack pos (word 4 xs) (drop 4 xs))
+        (Err (ShortLength pos))
+
+-- ---- Exact exhaustion
+
+-- This formulation reduces on zero and suc even when the
+-- predecessor is symbolic in an induction proof.
+
+abbrev pub stopped : ℕ → Bool
+stopped zero = true
+stopped (suc _) = false
+
+pub stopped_eq : (n : ℕ) → stopped n ≡ eqb n 0
+stopped_eq zero = refl
+stopped_eq (suc _) = grind_qf
+
+abbrev pub finish : ℕ → Bytes → List Param → Answer
+finish total xs acc =
+    cond (eqb (length xs) 0)
+        (Ok acc)
+        (Err (Trailing (total - length xs)))
+
+-- ---- Column sequence
+
+-- The continuation receives the unconsumed input and all
+-- values collected so far, in their original order.
+
+abbrev pub Continue : Type 0
+Continue = Bytes → List Param → Answer
+
+abbrev pub advance : Continue → List Param → Piece → Answer
+
+advance _ _ (Err e) = Err e
+
+advance next acc (Ok p) =
+    next p.1 (acc ++ [ p.0 ])
+
+-- Use one additional unit of fuel to expose the terminal
+-- test even when the count is an unknown natural.
+--
+-- Each successful field consumes one unit. The last unit
+-- performs the exact exhaustion check.
+
+abbrev pub run : ℕ → ℕ → Bytes → List Param → Answer
+
+run zero total xs acc =
+    finish total xs acc
+
+run (suc n) total xs acc =
+    cond (stopped n)
+        (finish total xs acc)
+        (advance
+            (λ ys more. run n total ys more)
+            acc
+            (piece (total - length xs) xs))
+
+abbrev pub walk : ℕ → ℕ → Bytes → List Param → Answer
+walk n total xs acc =
+    run (suc n) total xs acc
+
+-- ---- Count and initial bounds
+
+-- Refusal priority is body ceiling, count availability,
+-- column budget, column contents, exact exhaustion.
+
+abbrev pub checks : Bool → Bool → Bool → Answer → Answer
+
+checks small header allowed ans =
+    cond small
+        (cond header
+            (cond allowed ans (Err (ColumnLimit 0)))
+            (Err (ShortCount 0)))
+        (Err (BodyLimit 1048576))
+
+abbrev pub decode : ℕ → Bytes → Answer
+
+decode limit xs =
+    let n = word 2 xs in
+    checks
+        (leb (length xs) 1048576)
+        (full 2 xs)
+        (leb n 65535 && leb n limit)
+        (walk n (length xs) (drop 2 xs) [])

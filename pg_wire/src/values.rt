@@ -1,0 +1,70 @@
+//! Measurement of a borrowed nullable value block.
+//!
+//! The block consists of its two-byte count followed by one four-byte
+//! length and its payload, if present, for each value.
+//!
+//! A NULL value contributes four bytes, as does a present empty value.
+//! Their encodings differ in the length word. Bind writes the block
+//! after this measurement and its own envelope checks succeed.
+
+use crate::MAX_MESSAGE;
+
+/// Number of payload bytes, excluding the four-byte length word.
+#[total]
+fn payload(p: Option<&[u8]>) -> usize
+    ensures {
+        result ≡ specs.payload p
+    }
+{
+    match p {
+        None => return 0,
+        Some(bytes) => return bytes.len(),
+    }
+}
+
+/// Measure the exact size of the count and nullable values.
+///
+/// The cap is a budget for this block alone. An enclosing
+/// message builder must also account for its other fields.
+///
+/// Raw payloads may contain zero bytes. NULL is represented by None.
+///
+/// Refuse counts above 65535 and blocks above either cap.
+/// The library ceiling also bounds every individual payload below
+/// the maximum positive Int32 length.
+///
+/// Intermediate arithmetic uses u128. An already accepted running
+/// total plus one x86-64 slice length and four fits that width.
+#[total]
+pub fn measure_values(
+    params: &[Option<&[u8]>],
+    cap: usize,
+) -> Option<usize>
+    ensures {
+        result ≡ specs.measured cap params.now
+    }
+{
+    if params.len() > 65535 {
+        return None;
+    }
+
+    if cap < 2 {
+        return None;
+    }
+
+    let mut total = 2u128;
+
+    for &p in params {
+        total = total + 4 + payload(p) as u128;
+
+        if total > MAX_MESSAGE as u128 {
+            return None;
+        }
+
+        if total > cap as u128 {
+            return None;
+        }
+    }
+
+    Some(total as usize)
+}

@@ -1,0 +1,113 @@
+-- Measurement preserves the total mathematical size of the entire
+-- block as the sum of the running total and all remaining fields.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pg_wire.crate.given use
+    bind-write_values-given,
+    description-collect-given,
+    diagnostic-diagnostic_fields-given,
+    diagnostic-diagnostic_field-given,
+    frontend-write_oids-given,
+    row-collect-given,
+    typed-parameters-given,
+    typed-views-given,
+    values-measure_values-given
+
+from Rattle.pg_wire.specs use fields
+from Rattle.pg_wire.specs.Typed use clean, ids_of, cells, lent
+from Rattle.pg_wire.specs.Bind use encoded
+from Rattle.pg_wire.specs.Frontend use bounded, oid_words
+from Rattle.pg_wire.specs.Row use walk
+from Rattle.pg_wire.specs.Description use walk as describe_walk
+from Rattle.pg_wire.specs.Diagnostic use walk as diag_walk, first
+
+from RattleGenerated.Prelude use
+    [], length, ◌+◌, ◌++◌, ◌≡◌, ◌≤◌
+
+abbrev pub typed-parameters {𝓁} : typed-parameters-given {𝓁, _}
+typed-parameters = record {
+  loop-p = λ now.
+      (length now.args.items.now ≤ 65535)
+      × (clean now.args.items.now ≡ clean now.p-iterator)
+      × (now.ids ++ ids_of now.p-iterator ≡ ids_of now.args.items.now)
+      × (now.storage ++ cells now.p-iterator ≡ cells now.args.items.now);
+}
+
+abbrev pub typed-views {𝓁} : typed-views-given {𝓁, _}
+typed-views = record {
+  loop-item = λ now.
+      now.out ++ lent now.item-iterator ≡ lent now.args.storage.now;
+}
+
+abbrev pub values-measure_values {𝓁} :
+    values-measure_values-given {𝓁, _}
+
+values-measure_values = record {
+  loop-p = λ now.
+      (length now.args.params.now ≤ 65535)
+      × (now.total ≤ 1048576)
+      × (now.total ≤ now.args.cap)
+      × (now.total + fields now.p-iterator
+          ≡ 2 + fields now.args.params.now);
+}
+
+-- The loop starts after writing the count. Its initial output
+-- includes the caller's prefix and the two count bytes.
+abbrev pub bind-write_values {𝓁} :
+    bind-write_values-given {𝓁, _}
+
+bind-write_values = record {
+  loop-p = λ now.
+      (fields now.p-iterator ≤ 1048576)
+      × (now.out.old ++ encoded now.p-iterator
+          ≡ now.out-initial.old ++ encoded now.p-iterator-initial);
+}
+
+-- The initial output includes the count. Each u32 proves the
+-- range of one head while its bytes move into the output.
+abbrev pub frontend-write_oids {𝓁} : frontend-write_oids-given {𝓁, _}
+frontend-write_oids = record {
+  loop-oid = λ now.
+      (bounded now.args.oids.now ≡ bounded now.oid-iterator)
+      × (now.out.old ++ oid_words now.oid-iterator
+          ≡ now.out-initial.old ++ oid_words now.oid-iterator-initial);
+}
+
+abbrev pub row-collect {𝓁} : row-collect-given {𝓁, _}
+row-collect = record {
+  columns = λ now.
+      (length now.rest.now ≤ now.args.total)
+      × (walk now.args.count now.args.total now.args.input.now []
+          ≡ walk now.left now.args.total now.rest.now now.out);
+  columns-measure = λ now. now.left;
+}
+
+abbrev pub description-collect {𝓁} : description-collect-given {𝓁, _}
+description-collect = record {
+  columns = λ now.
+      (length now.rest.now ≤ now.args.total)
+      × (describe_walk now.args.count now.args.total now.args.input.now []
+          ≡ describe_walk now.left now.args.total now.rest.now now.out);
+  columns-measure = λ now. now.left;
+}
+
+abbrev pub diagnostic-diagnostic_fields {𝓁} :
+    diagnostic-diagnostic_fields-given {𝓁, _}
+diagnostic-diagnostic_fields = record {
+  scan = λ now.
+      (length now.args.body.now ≤ 1048576)
+      × (length now.rest.now ≤ length now.args.body.now)
+      × (diag_walk now.args.max_fields (length now.args.body.now) now.args.body.now []
+          ≡ diag_walk now.left (length now.args.body.now) now.rest.now now.out);
+  scan-measure = λ now. now.left;
+}
+
+abbrev pub diagnostic-diagnostic_field {𝓁} :
+    diagnostic-diagnostic_field-given {𝓁, _}
+diagnostic-diagnostic_field = record {
+  loop-item = λ now.
+      first now.args.code now.args.items.now
+        ≡ first now.args.code now.item-iterator;
+}

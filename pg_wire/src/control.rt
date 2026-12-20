@@ -1,0 +1,126 @@
+//! Fixed backend control messages and CommandComplete.
+//!
+//! These functions consume already isolated message bodies.
+//! acknowledgement also checks its supplied backend tag.
+
+use crate::{Ack, BackendError, MAX_MESSAGE, Transaction};
+use crate::cstring;
+ghost { from Rattle.pg_wire.specs.Control use ready, identify, acknowledge, command };
+
+/// A ReadyForQuery body is exactly one transaction-status byte.
+///
+/// A missing status is an error even when the connection was
+/// previously idle. Excess bytes take priority over an invalid byte.
+#[total]
+pub fn ready_for_query(
+    body: &[u8],
+) -> Result<Transaction, BackendError>
+    ensures {
+        result ≡ ready body.now
+    }
+{
+    let Some((status, tail)) = body.split_first() else {
+        return Err(BackendError::MissingStatus(0));
+    };
+
+    if tail.len() != 0 {
+        return Err(BackendError::ExtraBytes(1));
+    }
+
+    if *status == b'I' {
+        return Ok(Transaction::Idle);
+    }
+
+    if *status == b'T' {
+        return Ok(Transaction::InTransaction);
+    }
+
+    if *status == b'E' {
+        return Ok(Transaction::Failed);
+    }
+
+    Err(BackendError::InvalidStatus(0))
+}
+
+#[total]
+fn ack_tag(tag: u8) -> Result<Ack, BackendError>
+    ensures {
+        result ≡ identify tag
+    }
+{
+    if tag == b'1' {
+        return Ok(Ack::ParseComplete);
+    }
+
+    if tag == b'2' {
+        return Ok(Ack::BindComplete);
+    }
+
+    if tag == b'3' {
+        return Ok(Ack::CloseComplete);
+    }
+
+    if tag == b'n' {
+        return Ok(Ack::NoData);
+    }
+
+    if tag == b'I' {
+        return Ok(Ack::EmptyQueryResponse);
+    }
+
+    if tag == b's' {
+        return Ok(Ack::PortalSuspended);
+    }
+
+    Err(BackendError::UnknownAck(0))
+}
+
+/// Decode one of the six supported empty backend messages.
+///
+/// Body exhaustion is checked before tag classification.
+/// UnknownAck identifies offset zero of the enclosing frame.
+#[total]
+pub fn acknowledgement(
+    tag: u8,
+    body: &[u8],
+) -> Result<Ack, BackendError>
+    ensures {
+        result ≡ acknowledge tag body.now
+    }
+{
+    if body.len() != 0 {
+        return Err(BackendError::ExtraBytes(0));
+    }
+
+    ack_tag(tag)
+}
+
+/// Decode the single String in a CommandComplete body.
+///
+/// The result excludes its trailing NUL. This layer preserves
+/// the command tag verbatim and does not interpret affected rows.
+#[total]
+pub fn command_complete(
+    body: &[u8],
+) -> Result<&[u8], BackendError>
+    ensures {
+        elim result [
+          | Ok tag ↦ command body.now ≡ Ok tag.now
+          | Err e ↦ command body.now ≡ Err e
+        ]
+    }
+{
+    if body.len() > MAX_MESSAGE {
+        return Err(BackendError::BodyTooLarge(MAX_MESSAGE));
+    }
+
+    let Some((tag, rest)) = cstring::cut(body) else {
+        return Err(BackendError::Unterminated(0));
+    };
+
+    if rest.len() != 0 {
+        return Err(BackendError::ExtraBytes(body.len() - rest.len()));
+    }
+
+    Ok(tag)
+}

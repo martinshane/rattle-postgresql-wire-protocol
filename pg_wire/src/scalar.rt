@@ -1,0 +1,194 @@
+//! Canonical PostgreSQL text-format scalar conversions.
+//!
+//! The integer readers accept exactly the signed decimal spelling
+//! produced by integer_text, within the requested signed width.
+//! Positive values have no sign. Zero is exactly "0".
+//!
+//! The boolean reader accepts exactly the server output bytes t and f.
+//!
+//! A reader takes a present DataRow field. The caller handles SQL
+//! NULL separately and checks the column's OID and format code.
+//! None from a scalar reader means an invalid present value.
+//!
+//! These contracts concern the byte representation. They make no
+//! claim about SQL validity, coercions or server interpretation.
+
+use core::num::ParseIntError;
+use core::str::{from_utf8, Utf8Error};
+
+ghost { from Rattle.core.specs.Numbers.Decimal use of_integer };
+
+ghost {
+    from Rattle.pg_wire.specs.Scalar use
+        hi, accept, verified, on_utf8, strict,
+        int2, int4, int8, truth, boolean
+};
+
+/// Format an integer in canonical signed decimal.
+///
+/// Widening an i16 or i32 to i64 preserves its mathematical value.
+/// This function also handles i64::MIN without negating it.
+#[total]
+pub fn integer_text(value: i64) -> String
+    ensures {
+        result ≡ of_integer value
+    }
+{
+    value.to_string()
+}
+
+/// PostgreSQL's canonical boolean representation.
+#[total]
+pub fn bool_text(value: bool) -> &'static [u8]
+    ensures {
+        result.now ≡ truth value
+    }
+{
+    if value {
+        return b"t";
+    }
+
+    b"f"
+}
+
+/// Compare the complete input spelling, including its sign.
+/// The i64 argument already supplies both signed range bounds.
+#[total]
+fn canonical(text: &str, value: i64) -> Option<i64>
+    ensures {
+        result ≡ accept hi text.now value
+    }
+{
+    let shown = integer_text(value);
+
+    if text == shown.as_str() {
+        return Some(value);
+    }
+
+    None
+}
+
+/// Preserve a parse failure. A successful parse needs an
+/// additional spelling check because FromStr accepts aliases.
+#[total]
+fn finish_parse(
+    text: &str,
+    parsed: Result<i64, ParseIntError>,
+) -> Option<i64>
+    ensures {
+        result ≡ verified text.now parsed
+    }
+{
+    match parsed {
+        Ok(value) => canonical(text, value),
+        Err(_) => None,
+    }
+}
+
+/// The library parser establishes the signed decimal relation.
+/// The separate proof connects that relation to strict.
+#[total]
+fn read_text(text: &str) -> Option<i64>
+    ensures {
+        result ≡ strict hi text.now
+    }
+{
+    finish_parse(text, text.parse::<i64>())
+}
+
+/// Handle a failed UTF-8 conversion without interpreting its bytes.
+#[total]
+fn finish_utf8(
+    checked: Result<&str, Utf8Error>,
+) -> Option<i64>
+    ensures {
+        result ≡ on_utf8 checked
+    }
+{
+    match checked {
+        Ok(text) => read_text(text),
+        Err(_) => None,
+    }
+}
+
+/// Read a present PostgreSQL int8 field.
+///
+/// Both signed endpoints are accepted. Empty input, a plus sign,
+/// negative zero, redundant leading zeros, whitespace, invalid
+/// UTF-8 and out-of-range values are refused.
+#[total]
+pub fn read_i64(raw: &[u8]) -> Option<i64>
+    ensures {
+        result ≡ int8 raw.now
+    }
+{
+    finish_utf8(from_utf8(raw))
+}
+
+/// Read a present PostgreSQL int2 field.
+/// Narrow only after checking both endpoints.
+#[total]
+pub fn read_i16(raw: &[u8]) -> Option<i16>
+    ensures {
+        result ≡ int2 raw.now
+    }
+{
+    let value = read_i64(raw)?;
+
+    if value < i16::MIN as i64 {
+        return None;
+    }
+
+    if value > i16::MAX as i64 {
+        return None;
+    }
+
+    Some(value as i16)
+}
+
+/// Read a present PostgreSQL int4 field.
+/// Narrow only after checking both endpoints.
+#[total]
+pub fn read_i32(raw: &[u8]) -> Option<i32>
+    ensures {
+        result ≡ int4 raw.now
+    }
+{
+    let value = read_i64(raw)?;
+
+    if value < i32::MIN as i64 {
+        return None;
+    }
+
+    if value > i32::MAX as i64 {
+        return None;
+    }
+
+    Some(value as i32)
+}
+
+/// Read exactly one canonical PostgreSQL boolean output byte.
+#[total]
+pub fn read_bool(raw: &[u8]) -> Option<bool>
+    ensures {
+        result ≡ boolean raw.now
+    }
+{
+    let Some((first, rest)) = raw.split_first() else {
+        return None;
+    };
+
+    if rest.len() != 0 {
+        return None;
+    }
+
+    if *first == b't' {
+        return Some(true);
+    }
+
+    if *first == b'f' {
+        return Some(false);
+    }
+
+    None
+}

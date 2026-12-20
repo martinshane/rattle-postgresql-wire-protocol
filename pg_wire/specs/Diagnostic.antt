@@ -1,0 +1,114 @@
+-- ErrorResponse and NoticeResponse share this field layout.
+--
+-- Preserve every well-formed field in wire order. Lookups skip
+-- unrecognized codes and return the first matching occurrence.
+--
+-- The terminator is a code byte. It is distinct from the zero
+-- that terminates the preceding field value.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes
+from Rattle.pg_wire.specs.CString use cut
+from Rattle.pg_wire.specs.Row use stopped
+
+from Rattle.pg_wire.types use
+    BackendError, BodyTooLarge, ExtraBytes, Unterminated,
+    MissingTerminator, EmptyFields, TooManyFields
+
+from RattleGenerated.Prelude use
+    List, [], Option, None, Some, Result, Ok, Err,
+    cond, eqb, leb, length, ℕ,
+    ◌+◌, ◌-◌, ◌++◌, ◌∷◌
+
+from RattleOwnership.References use RefValue
+
+abbrev pub Field : Type 0
+Field = ℕ × RefValue Bytes
+
+abbrev pub Items : Type 0
+Items = List Field
+
+abbrev pub Answer : Type 0
+Answer = Result Items BackendError
+
+abbrev pub entry : ℕ → Bytes → Field
+entry code value =
+    let b : RefValue Bytes = record { now = value } in
+    (code, b)
+
+-- ---- Lookup
+
+abbrev pub first :
+    ℕ → Items → Option (RefValue Bytes)
+
+first _ [] = None
+first code (p ∷ ps) =
+    cond (eqb p.0 code)
+        (Some p.1)
+        (first code ps)
+
+-- ---- Final code byte
+
+abbrev pub finish :
+    ℕ → Bytes → Items → Answer
+
+finish pos xs acc =
+    cond (eqb (length xs) 0)
+        (cond (eqb (length acc) 0)
+            (Err (EmptyFields 0))
+            (Ok acc))
+        (Err (ExtraBytes (pos + 1)))
+
+-- ---- Field sequence
+
+abbrev pub Continue : Type 0
+Continue = Bytes → Items → Answer
+
+abbrev pub advance :
+    Continue → ℕ → ℕ → Items
+    → Option (Bytes × Bytes) → Answer
+
+advance _ _ pos _ None =
+    Err (Unterminated (pos + 1))
+
+advance next code pos acc (Some p) =
+    next p.1 (acc ++ [ entry code p.0 ])
+
+-- One extra unit allows the terminating code byte to be read
+-- when the entire caller field budget has been consumed.
+--
+-- The zero-fuel clause is unreachable from a successful advance
+-- of a positive remaining field budget.
+
+abbrev pub run :
+    ℕ → ℕ → Bytes → Items → Answer
+
+run zero _ _ _ = Err (TooManyFields 0)
+
+run (suc n) total [] _ =
+    Err (MissingTerminator total)
+
+run (suc n) total (code ∷ xs) acc =
+    let pos = total - length (code ∷ xs) in
+    cond (stopped code)
+        (finish pos xs acc)
+        (cond (stopped n)
+            (Err (TooManyFields pos))
+            (advance
+                (λ ys more. run n total ys more)
+                code pos acc (cut xs)))
+
+abbrev pub walk :
+    ℕ → ℕ → Bytes → Items → Answer
+
+walk n total xs acc =
+    run (suc n) total xs acc
+
+abbrev pub decode :
+    ℕ → Bytes → Answer
+
+decode limit xs =
+    cond (leb (length xs) 1048576)
+        (walk limit (length xs) xs [])
+        (Err (BodyTooLarge 1048576))

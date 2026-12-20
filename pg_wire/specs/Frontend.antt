@@ -1,0 +1,222 @@
+-- PostgreSQL protocol 3.0 frontend messages for extended queries.
+--
+-- The executable specifications return either all bytes of one
+-- message or a specific refusal.
+--
+-- Writes relates that result to the public append API.
+-- FrontendSafety supplies independent framing and body grammars.
+
+from Rattle.pg_wire.specs use Bytes, fits
+from Rattle.pg_wire.specs.CString use cut
+
+from Rattle.pg_wire.types use
+    ObjectKind, Statement, Portal,
+    FrontendError, TypeCount, MessageTooLarge,
+    NameNul, SqlNul, InvalidRowLimit
+
+from RattleGenerated.Prelude use
+    Bool, List, [], Option, None, Some, Result, Ok, Err,
+    cond, leb, length, ltb, true, ℕ,
+    ◌&&◌, ◌+◌, ◌*◌, ◌++◌, ◌∷◌, ◌≡◌
+
+from Rattle.core.specs.Numbers.Bits use big_endian
+
+-- ---- Executable outcome and append semantics
+
+abbrev pub Outcome : Type 0
+Outcome = Result Bytes FrontendError
+
+abbrev pub Verdict : Type 0
+Verdict = Result (Unit {0}) FrontendError
+
+abbrev pub status : Outcome → Verdict
+status (Ok _) = Ok tt
+status (Err e) = Err e
+
+abbrev pub updated : Outcome → Bytes → Bytes
+updated (Ok wire) before = before ++ wire
+updated (Err _) before = before
+
+abbrev pub Writes :
+    Outcome → Bytes → Bytes → Verdict → Type 0
+
+Writes plan before after answer =
+    (status plan ≡ answer)
+    × (after ≡ updated plan before)
+
+-- ---- First embedded NUL
+
+-- Reuse the backend CString reader. The first NUL's index
+-- is exactly the length of the prefix returned by cut.
+
+abbrev pub position :
+    Option (Bytes × Bytes) → Option ℕ
+
+position None = None
+position (Some p) = Some (length p.0)
+
+abbrev pub nul : Bytes → Option ℕ
+nul xs = position (cut xs)
+
+-- A name and the Parse SQL text have separate error identities.
+
+abbrev pub guard :
+    Option ℕ → (ℕ → FrontendError) → Outcome → Outcome
+
+guard None _ next = next
+guard (Some i) reason _ = Err (reason i)
+
+-- ---- Common validation and serialization
+
+abbrev pub sized : ℕ → ℕ → Outcome → Outcome
+
+sized cap n next =
+    cond (fits cap n)
+        next
+        (Err MessageTooLarge)
+
+abbrev pub checked_name :
+    ℕ → ℕ → Bytes → Outcome → Outcome
+
+checked_name cap n name next =
+    sized cap n (guard (nul name) NameNul next)
+
+abbrev pub packet :
+    ℕ → ℕ → Bytes → Bytes
+
+packet tag n content =
+    tag ∷ (big_endian 4 n ++ content)
+
+-- ---- Parameter type OIDs
+
+-- A PostgreSQL OID uses all 32 bits. In particular zero is
+-- permitted and denotes a type left unspecified by the frontend.
+--
+-- bounded is a mathematical consequence of reading u32 values.
+-- It is carried out of the writer's loop for the grammar theorem.
+
+abbrev pub bounded : List ℕ → Bool
+bounded [] = true
+bounded (oid ∷ ids) =
+    ltb oid 4294967296 && bounded ids
+
+abbrev pub oid_words : List ℕ → Bytes
+oid_words [] = []
+oid_words (oid ∷ ids) =
+    big_endian 4 oid ++ oid_words ids
+
+abbrev pub oid_block : List ℕ → Bytes
+oid_block ids =
+    big_endian 2 (length ids) ++ oid_words ids
+
+-- ---- Parse
+
+-- Four length bytes, two String terminators, a two-byte count,
+-- and four bytes for each supplied type OID.
+
+abbrev pub parse_size :
+    Bytes → Bytes → List ℕ → ℕ
+
+parse_size statement sql ids =
+    8 + length statement + length sql + 4 * length ids
+
+abbrev pub parse_body :
+    Bytes → Bytes → List ℕ → Bytes
+
+parse_body statement sql ids =
+    statement ++ (0 ∷ (sql ++ (0 ∷ oid_block ids)))
+
+abbrev pub parse_plan :
+    ℕ → Bytes → Bytes → List ℕ → Outcome
+
+parse_plan cap statement sql ids =
+    let n = parse_size statement sql ids in
+    let content = parse_body statement sql ids in
+
+    cond (leb (length ids) 65535)
+        (checked_name cap n statement
+            (guard (nul sql) SqlNul
+                (Ok (packet 80 n content))))
+        (Err TypeCount)
+
+-- Every successful call additionally establishes the range
+-- of each OID. There is no extra caller precondition.
+
+abbrev pub checked_oids :
+    Verdict → List ℕ → Bool
+
+checked_oids (Err _) _ = true
+checked_oids (Ok _) ids = bounded ids
+
+abbrev pub ParseWrites :
+    ℕ → Bytes → Bytes → List ℕ
+    → Bytes → Bytes → Verdict → Type 0
+
+ParseWrites cap statement sql ids before after answer =
+    Writes (parse_plan cap statement sql ids)
+        before after answer
+    × (checked_oids answer ids ≡ true)
+
+-- ---- Describe and Close
+
+abbrev pub selector : ObjectKind → ℕ
+selector Statement = 83
+selector Portal = 80
+
+abbrev pub object_size : Bytes → ℕ
+object_size name = 6 + length name
+
+abbrev pub object_plan :
+    ℕ → ℕ → ObjectKind → Bytes → Outcome
+
+object_plan tag cap kind name =
+    let n = object_size name in
+    let content = selector kind ∷ (name ++ [ 0 ]) in
+
+    checked_name cap n name
+        (Ok (packet tag n content))
+
+abbrev pub describe_plan :
+    ℕ → ObjectKind → Bytes → Outcome
+
+describe_plan cap kind name =
+    object_plan 68 cap kind name
+
+abbrev pub close_plan :
+    ℕ → ObjectKind → Bytes → Outcome
+
+close_plan cap kind name =
+    object_plan 67 cap kind name
+
+-- ---- Execute
+
+-- Four length bytes, the terminated portal name and a
+-- nonnegative signed Int32 row limit.
+
+abbrev pub execute_size : Bytes → ℕ
+execute_size portal = 9 + length portal
+
+abbrev pub execute_plan :
+    ℕ → Bytes → ℕ → Outcome
+
+execute_plan cap portal rows =
+    let n = execute_size portal in
+    let content = portal ++ (0 ∷ big_endian 4 rows) in
+
+    cond (ltb rows 2147483648)
+        (checked_name cap n portal
+            (Ok (packet 69 n content)))
+        (Err InvalidRowLimit)
+
+-- ---- Sync and Terminate
+
+abbrev pub fixed_plan : ℕ → ℕ → Outcome
+
+fixed_plan tag cap =
+    sized cap 4 (Ok (packet tag 4 []))
+
+abbrev pub sync_plan : ℕ → Outcome
+sync_plan cap = fixed_plan 83 cap
+
+abbrev pub terminate_plan : ℕ → Outcome
+terminate_plan cap = fixed_plan 88 cap

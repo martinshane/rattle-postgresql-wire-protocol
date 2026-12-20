@@ -1,0 +1,665 @@
+-- Independent properties of PostgreSQL frontend encoders.
+--
+-- Envelope reuses Safety.Frame with the exact newly appended
+-- message and an empty suffix.
+--
+-- The Parse grammar reads its count and all OIDs as consecutive
+-- words using DescriptionSafety.Strip and Safety.number.
+--
+-- The Describe and Close grammar independently specifies the
+-- statement and portal selector bytes.
+--
+-- Execute reads its row count as one complete four-byte word.
+-- Sync and Terminate have empty bodies.
+
+from Prim.Native.Nat use suc
+
+from Rattle.pg_wire.specs use Bytes, fits, declared
+
+from Rattle.pg_wire.specs.CString use
+    cut, cut_step, absent, present
+
+from Rattle.pg_wire.specs.Safety use
+    Frame, number, four_value, be16_again, be32_again
+
+from Rattle.pg_wire.specs.DescriptionSafety use
+    Strip, raw
+
+from Rattle.pg_wire.specs.Frontend use
+    Outcome, Verdict, Writes,
+    position, nul, guard, sized, checked_name, packet,
+    bounded, oid_words, oid_block,
+    parse_size, parse_body, parse_plan, ParseWrites,
+    selector, object_size, object_plan,
+    describe_plan, close_plan,
+    execute_size, execute_plan,
+    fixed_plan, sync_plan, terminate_plan
+
+from Rattle.pg_wire.types use
+    ObjectKind, Statement, Portal,
+    FrontendError, TypeCount, MessageTooLarge,
+    NameNul, SqlNul, InvalidRowLimit
+
+from RattleGenerated.Prelude use
+    Bool, List, [], Option, None, Some, Ok, Err,
+    cond, drop, eqb, false, leb, length, ltb,
+    refl, take, true, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.core.specs.Numbers.Bits use
+    big_endian, of_big_endian
+
+from Rattle.std.specs.System.Path.Parts use Lacks
+
+from native.Bool use
+    eqb-eq-true_iff, eqb-eq-false_iff,
+    leb-eq-true_iff, ltb-eq-true_iff
+
+from native.List use length-append, take_left, drop_left
+
+from std.Bool use and-eq-true_iff
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- First-NUL correctness
+
+-- The successful search result contains the exact offset
+-- of a delimiter preceded by no earlier zero.
+--
+-- None establishes the absence of any zero.
+
+abbrev pub First : Bytes → Option ℕ → Type 0
+
+First xs None = Lacks 0 xs
+
+First xs (Some i) =
+    (prefix : Bytes)
+    × (rest : Bytes)
+    × Lacks 0 prefix
+    × (xs ≡ prefix ++ (0 ∷ rest))
+    × (length prefix ≡ i)
+
+first_step :
+    (x : ℕ) (xs : Bytes)
+    (later : Option (Bytes × Bytes))
+    → First xs (position later)
+    → (hit : Bool)
+    → eqb x 0 ≡ hit
+    → First (x ∷ xs)
+        (position (cut_step x xs hit later))
+
+first_step x xs _ _ true e =
+    ([],
+     xs,
+     tt,
+     ap (λ b. b ∷ xs) ((eqb-eq-true_iff x 0).0 e),
+     refl)
+
+first_step x _ None h false e =
+    ((eqb-eq-false_iff x 0).0 e, h)
+
+first_step x _ (Some p) h false e =
+    (x ∷ h.0,
+     h.1,
+     ((eqb-eq-false_iff x 0).0 e, h.2),
+     ap (λ bs. x ∷ bs) h.3,
+     ap suc h.4)
+
+pub first_sound :
+    (xs : Bytes)
+    → First xs (nul xs)
+
+first_sound [] = tt
+
+first_sound (x ∷ xs) =
+    first_step x xs (cut xs)
+        (first_sound xs) (eqb x 0) refl
+
+pub clean :
+    (xs : Bytes)
+    → nul xs ≡ None
+    → Lacks 0 xs
+
+clean xs e =
+    subst (First xs) e (first_sound xs)
+
+pub clean_complete :
+    (xs : Bytes)
+    → Lacks 0 xs
+    → nul xs ≡ None
+
+clean_complete xs h =
+    ap position (absent xs h)
+
+pub first_at :
+    (prefix rest : Bytes)
+    → Lacks 0 prefix
+    → nul (prefix ++ (0 ∷ rest))
+        ≡ Some (length prefix)
+
+first_at prefix rest h =
+    ap position (present prefix rest h)
+
+-- ---- The public append convention
+
+-- A refused append returns precisely the specified refusal
+-- and preserves every previously supplied byte.
+
+pub refused :
+    (plan : Outcome) (before after : Bytes)
+    (reason : FrontendError)
+    → Writes plan before after (Err reason)
+    → (plan ≡ Err reason) × (after ≡ before)
+
+refused (Ok _) _ _ _ p =
+    absurd (cc only p.0)
+
+refused (Err e) before after reason p =
+    (cc only p.0, p.1)
+
+-- On success recover the exact executable specification bytes.
+
+accepted :
+    (plan : Outcome) (before after : Bytes)
+    → Writes plan before after (Ok tt)
+    → (wire : Bytes)
+      × (plan ≡ Ok wire)
+      × (after ≡ before ++ wire)
+
+accepted (Err _) _ _ p =
+    absurd (cc only p.0)
+
+accepted (Ok wire) before after p =
+    (wire, refl, p.1)
+
+-- ---- Inverting successful preflight
+
+passed :
+    (test : Bool) (reason : FrontendError)
+    (next : Outcome) (wire : Bytes)
+    → cond test next (Err reason) ≡ Ok wire
+    → (test ≡ true) × (next ≡ Ok wire)
+
+passed true _ _ _ e = (refl, e)
+passed false _ _ _ e = absurd (cc only e)
+
+guarded :
+    (found : Option ℕ)
+    (reason : ℕ → FrontendError)
+    (next : Outcome) (wire : Bytes)
+    → guard found reason next ≡ Ok wire
+    → (found ≡ None) × (next ≡ Ok wire)
+
+guarded None _ _ _ e = (refl, e)
+guarded (Some _) _ _ _ e = absurd (cc only e)
+
+size_ok :
+    (cap n : ℕ) (next : Outcome) (wire : Bytes)
+    → sized cap n next ≡ Ok wire
+    → (n ≤ cap)
+      × (n ≤ 1048576)
+      × (next ≡ Ok wire)
+
+size_ok cap n next wire e =
+    let ok =
+        passed (fits cap n) MessageTooLarge next wire e in
+
+    let limits =
+        (and-eq-true_iff
+            (leb n cap)
+            (leb n 1048576)).0 ok.0 in
+
+    ((leb-eq-true_iff n cap).0 limits.0,
+     (leb-eq-true_iff n 1048576).0 limits.1,
+     ok.1)
+
+name_ok :
+    (cap n : ℕ) (name : Bytes)
+    (next : Outcome) (wire : Bytes)
+    → checked_name cap n name next ≡ Ok wire
+    → (n ≤ cap)
+      × (n ≤ 1048576)
+      × Lacks 0 name
+      × (next ≡ Ok wire)
+
+name_ok cap n name next wire e =
+    let size =
+        size_ok cap n (guard (nul name) NameNul next) wire e in
+
+    let check =
+        guarded (nul name) NameNul next wire size.2 in
+
+    (size.0,
+     size.1,
+     clean name check.0,
+     check.1)
+
+-- ---- Exact word arithmetic
+
+read16 :
+    (n : ℕ)
+    → n ≤ 65535
+    → number 0 (big_endian 2 n) ≡ n
+
+read16 n bound =
+    let h = big_endian 2 n in
+
+    let same : number 0 h ≡ of_big_endian h =
+        omega only in
+
+    same ∙ be16_again n (omega only bound)
+
+read32 :
+    (n : ℕ)
+    → n < 4294967296
+    → number 0 (big_endian 4 n) ≡ n
+
+read32 n bound =
+    four_value (big_endian 4 n) refl
+    ∙ be32_again n bound
+
+-- ---- Common envelope theorem
+
+-- The independent statement fixes the original prefix,
+-- the tag, the entire body and the exact ending offset.
+
+abbrev pub Envelope :
+    ℕ → ℕ → Bytes → Bytes → Bytes → Type 0
+
+Envelope cap tag before after content =
+    let wire = drop (length before) after in
+
+    (take (length before) after ≡ before)
+    × Frame cap tag wire content []
+    × (declared wire ≡ length wire - 1)
+
+envelope :
+    (cap tag n : ℕ) (before after content : Bytes)
+    → n ≤ cap
+    → n ≤ 1048576
+    → n ≡ 4 + length content
+    → after ≡ before ++ (tag ∷ (big_endian 4 n ++ content))
+    → Envelope cap tag before after content
+
+envelope cap tag n before after content caller small used appended =
+    let h = big_endian 4 n in
+    let msg = tag ∷ (h ++ content) in
+    let wire = drop (length before) after in
+
+    let prefix : take (length before) after ≡ before =
+        ap (λ xs. take (length before) xs) appended
+        ∙ take_left before msg in
+
+    let exact : wire ≡ msg =
+        ap (λ xs. drop (length before) xs) appended
+        ∙ drop_left before msg in
+
+    let framed : wire ≡ tag ∷ (h ++ (content ++ [])) =
+        exact
+        ∙ ap (λ xs. tag ∷ (h ++ xs))
+            (sym (append-nil content)) in
+
+    let decoded : number 0 h ≡ 4 + length content =
+        read32 n (omega only small) ∙ used in
+
+    let reported : declared wire ≡ n =
+        ap declared exact
+        ∙ be32_again n (omega only small) in
+
+    let wire_size : length wire ≡ length msg =
+        ap (λ (xs : Bytes). length xs) exact in
+
+    (prefix,
+     (h,
+      refl,
+      framed,
+      decoded,
+      omega only (used, caller),
+      omega only (used, small)),
+     omega only (reported, wire_size, used))
+
+-- ---- Independent parameter-type grammar
+
+-- The empty type list consumes precisely the empty suffix.
+-- Every other item consumes its own four-byte word.
+--
+-- No serializer definition occurs in these two predicates.
+
+abbrev pub OidWords :
+    List ℕ → Bytes → Type 0
+
+OidWords [] xs = xs ≡ []
+
+OidWords (oid ∷ ids) xs =
+    (rest : Bytes)
+    × Strip 4 raw oid xs rest
+    × OidWords ids rest
+
+abbrev pub TypeBlock :
+    List ℕ → Bytes → Type 0
+
+TypeBlock ids xs =
+    (rest : Bytes)
+    × Strip 2 raw (length ids) xs rest
+    × (length ids ≤ 65535)
+    × OidWords ids rest
+
+-- ---- OID serialization agrees with that grammar
+
+pub words_size :
+    (ids : List ℕ)
+    → length (oid_words ids) ≡ 4 * length ids
+
+words_size [] = refl
+words_size (_ ∷ ids) =
+    omega only (words_size ids)
+
+pub block_size :
+    (ids : List ℕ)
+    → length (oid_block ids) ≡ 2 + 4 * length ids
+
+block_size ids =
+    omega only (words_size ids)
+
+words_safe :
+    (ids : List ℕ)
+    → bounded ids ≡ true
+    → OidWords ids (oid_words ids)
+
+words_safe [] _ = refl
+
+words_safe (oid ∷ ids) ok =
+    let limits =
+        (and-eq-true_iff
+            (ltb oid 4294967296)
+            (bounded ids)).0 ok in
+
+    let bound : oid < 4294967296 =
+        (ltb-eq-true_iff oid 4294967296).0 limits.0 in
+
+    (oid_words ids,
+     (big_endian 4 oid,
+      refl,
+      refl,
+      read32 oid bound),
+     words_safe ids limits.1)
+
+pub types_safe :
+    (ids : List ℕ)
+    → length ids ≤ 65535
+    → bounded ids ≡ true
+    → TypeBlock ids (oid_block ids)
+
+types_safe ids count values =
+    (oid_words ids,
+     (big_endian 2 (length ids),
+      refl,
+      refl,
+      read16 (length ids) count),
+     count,
+     words_safe ids values)
+
+-- ---- Parse
+
+abbrev pub Parsed :
+    ℕ → Bytes → Bytes → List ℕ
+    → Bytes → Bytes → Type 0
+
+Parsed cap statement sql ids before after =
+    (types : Bytes)
+    × Lacks 0 statement
+    × Lacks 0 sql
+    × TypeBlock ids types
+    × Envelope cap 80 before after
+        (statement ++ (0 ∷ (sql ++ (0 ∷ types))))
+
+parse_length :
+    (statement sql : Bytes) (ids : List ℕ)
+    → parse_size statement sql ids
+        ≡ 4 + length (parse_body statement sql ids)
+
+parse_length statement sql ids =
+    let types = oid_block ids in
+    let tail = sql ++ (0 ∷ types) in
+
+    omega only (
+        block_size ids,
+        length-append sql (0 ∷ types),
+        length-append statement (0 ∷ tail))
+
+-- The successful public contract provides both the type count
+-- and every individual OID's range.
+
+pub parse_safe :
+    (cap : ℕ) (statement sql : Bytes)
+    (ids : List ℕ) (before after : Bytes)
+    → ParseWrites cap statement sql ids before after (Ok tt)
+    → Parsed cap statement sql ids before after
+
+parse_safe cap statement sql ids before after p =
+    let n = parse_size statement sql ids in
+    let content = parse_body statement sql ids in
+    let msg = packet 80 n content in
+    let sql_check = guard (nul sql) SqlNul (Ok msg) in
+
+    let sent =
+        accepted (parse_plan cap statement sql ids)
+            before after p.0 in
+
+    let counted =
+        passed (leb (length ids) 65535) TypeCount
+            (checked_name cap n statement sql_check)
+            sent.0 sent.1 in
+
+    let count : length ids ≤ 65535 =
+        (leb-eq-true_iff (length ids) 65535).0 counted.0 in
+
+    let named =
+        name_ok cap n statement sql_check sent.0 counted.1 in
+
+    let query =
+        guarded (nul sql) SqlNul (Ok msg) sent.0 named.3 in
+
+    let exact : msg ≡ sent.0 =
+        cc only query.1 in
+
+    let appended : after ≡ before ++ msg =
+        sent.2 ∙ ap (λ xs. before ++ xs) (sym exact) in
+
+    (oid_block ids,
+     named.2,
+     clean sql query.0,
+     types_safe ids count p.1,
+     envelope cap 80 n before after content
+        named.0 named.1
+        (parse_length statement sql ids)
+        appended)
+
+-- ---- Describe and Close
+
+-- Specify the two legal selector bytes independently of selector.
+
+abbrev pub Select :
+    ObjectKind → ℕ → Type 0
+
+Select Statement b = b ≡ 83
+Select Portal b = b ≡ 80
+
+selector_ok :
+    (kind : ObjectKind)
+    → Select kind (selector kind)
+
+selector_ok Statement = refl
+selector_ok Portal = refl
+
+abbrev pub Named :
+    ℕ → ℕ → ObjectKind → Bytes
+    → Bytes → Bytes → Type 0
+
+Named cap tag kind name before after =
+    (b : ℕ)
+    × Select kind b
+    × Lacks 0 name
+    × Envelope cap tag before after
+        (b ∷ (name ++ [ 0 ]))
+
+object_safe :
+    (tag cap : ℕ) (kind : ObjectKind) (name : Bytes)
+    (before after : Bytes)
+    → Writes (object_plan tag cap kind name)
+        before after (Ok tt)
+    → Named cap tag kind name before after
+
+object_safe tag cap kind name before after p =
+    let n = object_size name in
+    let content = selector kind ∷ (name ++ [ 0 ]) in
+    let msg = packet tag n content in
+
+    let sent =
+        accepted (object_plan tag cap kind name)
+            before after p in
+
+    let valid =
+        name_ok cap n name (Ok msg) sent.0 sent.1 in
+
+    let exact : msg ≡ sent.0 =
+        cc only valid.3 in
+
+    let appended : after ≡ before ++ msg =
+        sent.2 ∙ ap (λ xs. before ++ xs) (sym exact) in
+
+    let used : n ≡ 4 + length content =
+        omega only (length-append name [ 0 ]) in
+
+    (selector kind,
+     selector_ok kind,
+     valid.2,
+     envelope cap tag n before after content
+        valid.0 valid.1 used appended)
+
+pub describe_safe :
+    (cap : ℕ) (kind : ObjectKind) (name : Bytes)
+    (before after : Bytes)
+    → Writes (describe_plan cap kind name)
+        before after (Ok tt)
+    → Named cap 68 kind name before after
+
+describe_safe cap kind name before after p =
+    object_safe 68 cap kind name before after p
+
+pub close_safe :
+    (cap : ℕ) (kind : ObjectKind) (name : Bytes)
+    (before after : Bytes)
+    → Writes (close_plan cap kind name)
+        before after (Ok tt)
+    → Named cap 67 kind name before after
+
+close_safe cap kind name before after p =
+    object_safe 67 cap kind name before after p
+
+-- ---- Execute
+
+-- The portal terminator precedes one independently decoded
+-- four-byte word. The decoded word must be a nonnegative Int32.
+
+abbrev pub Executed :
+    ℕ → Bytes → ℕ → Bytes → Bytes → Type 0
+
+Executed cap portal rows before after =
+    (h : Bytes)
+    × Lacks 0 portal
+    × (rows < 2147483648)
+    × Strip 4 raw rows h []
+    × Envelope cap 69 before after
+        (portal ++ (0 ∷ h))
+
+pub execute_safe :
+    (cap : ℕ) (portal : Bytes) (rows : ℕ)
+    (before after : Bytes)
+    → Writes (execute_plan cap portal rows)
+        before after (Ok tt)
+    → Executed cap portal rows before after
+
+execute_safe cap portal rows before after p =
+    let n = execute_size portal in
+    let h = big_endian 4 rows in
+    let content = portal ++ (0 ∷ h) in
+    let msg = packet 69 n content in
+
+    let sent =
+        accepted (execute_plan cap portal rows)
+            before after p in
+
+    let limited =
+        passed (ltb rows 2147483648) InvalidRowLimit
+            (checked_name cap n portal (Ok msg))
+            sent.0 sent.1 in
+
+    let bound : rows < 2147483648 =
+        (ltb-eq-true_iff rows 2147483648).0 limited.0 in
+
+    let valid =
+        name_ok cap n portal (Ok msg) sent.0 limited.1 in
+
+    let exact : msg ≡ sent.0 =
+        cc only valid.3 in
+
+    let appended : after ≡ before ++ msg =
+        sent.2 ∙ ap (λ xs. before ++ xs) (sym exact) in
+
+    let used : n ≡ 4 + length content =
+        omega only (length-append portal (0 ∷ h)) in
+
+    (h,
+     valid.2,
+     bound,
+     (h,
+      refl,
+      sym (append-nil h),
+      read32 rows (omega only bound)),
+     envelope cap 69 n before after content
+        valid.0 valid.1 used appended)
+
+-- ---- Empty messages
+
+fixed_safe :
+    (tag cap : ℕ) (before after : Bytes)
+    → Writes (fixed_plan tag cap)
+        before after (Ok tt)
+    → Envelope cap tag before after []
+
+fixed_safe tag cap before after p =
+    let msg = packet tag 4 [] in
+
+    let sent =
+        accepted (fixed_plan tag cap)
+            before after p in
+
+    let valid =
+        size_ok cap 4 (Ok msg) sent.0 sent.1 in
+
+    let exact : msg ≡ sent.0 =
+        cc only valid.2 in
+
+    let appended : after ≡ before ++ msg =
+        sent.2 ∙ ap (λ xs. before ++ xs) (sym exact) in
+
+    envelope cap tag 4 before after []
+        valid.0 valid.1 refl appended
+
+pub sync_safe :
+    (cap : ℕ) (before after : Bytes)
+    → Writes (sync_plan cap) before after (Ok tt)
+    → Envelope cap 83 before after []
+
+sync_safe cap before after p =
+    fixed_safe 83 cap before after p
+
+pub terminate_safe :
+    (cap : ℕ) (before after : Bytes)
+    → Writes (terminate_plan cap) before after (Ok tt)
+    → Envelope cap 88 before after []
+
+terminate_safe cap before after p =
+    fixed_safe 88 cap before after p

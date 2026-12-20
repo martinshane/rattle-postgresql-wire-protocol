@@ -1,0 +1,187 @@
+-- ReadyForQuery, fixed empty acknowledgements and CommandComplete.
+--
+-- The independent properties below reconstruct the successful
+-- protocol body and, for acknowledgements, its tag.
+
+from Rattle.pg_wire.specs use Bytes
+from Rattle.pg_wire.specs.CString use Cut, cut, cut_sound
+
+from Rattle.pg_wire.types use
+    BackendError, BodyTooLarge, MissingStatus, InvalidStatus,
+    UnknownAck, ExtraBytes, Unterminated,
+    Transaction, Idle, InTransaction, Failed,
+    Ack, ParseComplete, BindComplete, CloseComplete,
+    NoData, EmptyQueryResponse, PortalSuspended
+
+from RattleGenerated.Prelude use
+    Option, None, Some, Result, Ok, Err, [],
+    cond, eqb, leb, length, refl, ℕ,
+    ◌-◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+from Rattle.std.specs.System.Path.Parts use Lacks
+from native.List use length-eq-zero_iff
+from std.Path use ap, subst, ◌∙◌
+
+-- ---- ReadyForQuery
+
+abbrev pub status :
+    ℕ → Result Transaction BackendError
+
+status b =
+    cond (eqb b 73) (Ok Idle)
+        (cond (eqb b 84) (Ok InTransaction)
+            (cond (eqb b 69) (Ok Failed)
+                (Err (InvalidStatus 0))))
+
+abbrev pub ready :
+    Bytes → Result Transaction BackendError
+
+ready [] = Err (MissingStatus 0)
+
+ready (b ∷ xs) =
+    cond (eqb (length xs) 0)
+        (status b)
+        (Err (ExtraBytes 1))
+
+-- Independent transaction-state spelling.
+
+abbrev pub status_byte : Transaction → ℕ
+status_byte Idle = 73
+status_byte InTransaction = 84
+status_byte Failed = 69
+
+pub ready_complete :
+    (t : Transaction)
+    → ready [ status_byte t ] ≡ Ok t
+
+ready_complete Idle = refl
+ready_complete InTransaction = refl
+ready_complete Failed = refl
+
+pub ready_sound :
+    (xs : Bytes) (t : Transaction)
+    → ready xs ≡ Ok t
+    → xs ≡ [ status_byte t ]
+
+ready_sound [] _ e = absurd (cc only e)
+ready_sound [ b ] Idle e = grind only e
+ready_sound [ b ] InTransaction e = grind only e
+ready_sound [ b ] Failed e = grind only e
+ready_sound (_ ∷ _ ∷ _) _ e = absurd (grind only e)
+
+-- ---- Fixed empty acknowledgements
+
+abbrev pub identify : ℕ → Result Ack BackendError
+
+identify tag =
+    cond (eqb tag 49) (Ok ParseComplete)
+        (cond (eqb tag 50) (Ok BindComplete)
+            (cond (eqb tag 51) (Ok CloseComplete)
+                (cond (eqb tag 110) (Ok NoData)
+                    (cond (eqb tag 73) (Ok EmptyQueryResponse)
+                        (cond (eqb tag 115) (Ok PortalSuspended)
+                            (Err (UnknownAck 0)))))))
+
+abbrev pub acknowledge :
+    ℕ → Bytes → Result Ack BackendError
+
+acknowledge tag xs =
+    cond (eqb (length xs) 0)
+        (identify tag)
+        (Err (ExtraBytes 0))
+
+-- Independent tag assignment.
+
+abbrev pub ack_byte : Ack → ℕ
+ack_byte ParseComplete = 49
+ack_byte BindComplete = 50
+ack_byte CloseComplete = 51
+ack_byte NoData = 110
+ack_byte EmptyQueryResponse = 73
+ack_byte PortalSuspended = 115
+
+pub ack_complete :
+    (a : Ack)
+    → acknowledge (ack_byte a) [] ≡ Ok a
+
+ack_complete ParseComplete = refl
+ack_complete BindComplete = refl
+ack_complete CloseComplete = refl
+ack_complete NoData = refl
+ack_complete EmptyQueryResponse = refl
+ack_complete PortalSuspended = refl
+
+pub ack_sound :
+    (tag : ℕ) (xs : Bytes) (a : Ack)
+    → acknowledge tag xs ≡ Ok a
+    → (xs ≡ []) × (tag ≡ ack_byte a)
+
+ack_sound tag [] ParseComplete e = (refl, grind only e)
+ack_sound tag [] BindComplete e = (refl, grind only e)
+ack_sound tag [] CloseComplete e = (refl, grind only e)
+ack_sound tag [] NoData e = (refl, grind only e)
+ack_sound tag [] EmptyQueryResponse e = (refl, grind only e)
+ack_sound tag [] PortalSuspended e = (refl, grind only e)
+ack_sound _ (_ ∷ _) _ e = absurd (grind only e)
+
+-- ---- CommandComplete
+
+abbrev pub finish_command :
+    ℕ → Option (Bytes × Bytes) → Result Bytes BackendError
+
+finish_command _ None = Err (Unterminated 0)
+
+finish_command total (Some p) =
+    cond (eqb (length p.1) 0)
+        (Ok p.0)
+        (Err (ExtraBytes (total - length p.1)))
+
+abbrev pub command :
+    Bytes → Result Bytes BackendError
+
+command xs =
+    cond (leb (length xs) 1048576)
+        (finish_command (length xs) (cut xs))
+        (Err (BodyTooLarge 1048576))
+
+-- A complete command tag has exactly one final delimiter.
+-- The returned bytes themselves contain no zero.
+
+command_step :
+    (xs : Bytes) (split : Option (Bytes × Bytes))
+    (tag : Bytes)
+    → Cut xs split
+    → finish_command (length xs) split ≡ Ok tag
+    → (xs ≡ tag ++ [ 0 ]) × Lacks 0 tag
+
+command_step _ None _ _ e =
+    absurd (cc only e)
+
+command_step xs (Some p) tag shape e =
+    let rest : p.1 ≡ [] =
+        (length-eq-zero_iff p.1).0 (grind only e) in
+
+    let same : p.0 ≡ tag =
+        grind only e in
+
+    (shape.0
+        ∙ ap (λ ys. p.0 ++ (0 ∷ ys)) rest
+        ∙ ap (λ bs. bs ++ [ 0 ]) same,
+     subst (Lacks 0) same shape.1)
+
+pub command_sound :
+    (xs tag : Bytes)
+    → command xs ≡ Ok tag
+    → (length xs ≤ 1048576)
+      × (xs ≡ tag ++ [ 0 ])
+      × Lacks 0 tag
+
+command_sound xs tag e =
+    let accepted :
+        finish_command (length xs) (cut xs) ≡ Ok tag =
+        grind only e in
+
+    let shape =
+        command_step xs (cut xs) tag (cut_sound xs) accepted in
+
+    (grind only e, shape.0, shape.1)

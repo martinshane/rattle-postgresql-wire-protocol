@@ -1,0 +1,187 @@
+//! Typed PostgreSQL Parse and Bind parameter preparation.
+//!
+//! parameters derives both ordered outputs from one input list.
+//! views lends the resulting storage to the existing Bind encoder.
+//!
+//! The numeric representation is owned by the returned storage.
+//! Text borrows its original UTF-8 string. Boolean literals borrow
+//! static bytes. SQL NULL has its own storage variant.
+//!
+//! The caller supplies SQL separately and retains responsibility
+//! for SQL validity, placeholder selection, server interpretation,
+//! client encoding negotiation and aggregate resource budgets.
+//!
+//! Parse and Bind continue to enforce their own message caps.
+
+use crate::{Encoded, Parameter, PgType};
+use crate::{bool_text, cstring, integer_text};
+
+ghost {
+    from Rattle.pg_wire.specs.Typed use
+        type_oid, kind, oid, usable, render, view, prepare, lent
+};
+
+/// PostgreSQL built-in OIDs are independent of the value.
+#[total]
+fn type_id(t: PgType) -> u32
+    ensures {
+        result ≡ type_oid t
+    }
+{
+    match t {
+        PgType::Smallint => 21,
+        PgType::Integer => 23,
+        PgType::Bigint => 20,
+        PgType::Boolean => 16,
+        PgType::TextType => 25,
+    }
+}
+
+/// A typed NULL keeps its declared PostgreSQL type.
+#[total]
+fn parameter_type(p: Parameter<'_>) -> PgType
+    ensures {
+        result ≡ kind p
+    }
+{
+    match p {
+        Parameter::Int2(_) => PgType::Smallint,
+        Parameter::Int4(_) => PgType::Integer,
+        Parameter::Int8(_) => PgType::Bigint,
+        Parameter::Bool(_) => PgType::Boolean,
+        Parameter::Text(_) => PgType::TextType,
+        Parameter::Null(t) => t,
+    }
+}
+
+#[total]
+fn parameter_oid(p: Parameter<'_>) -> u32
+    ensures {
+        result ≡ oid p
+    }
+{
+    type_id(parameter_type(p))
+}
+
+/// Typed text cannot contain NUL. The existing raw Bind API
+/// remains available for byte-preserving lower-level work.
+#[total]
+fn allowed(p: Parameter<'_>) -> bool
+    ensures {
+        result ≡ usable p
+    }
+{
+    match p {
+        Parameter::Int2(_) => true,
+        Parameter::Int4(_) => true,
+        Parameter::Int8(_) => true,
+        Parameter::Bool(_) => true,
+        Parameter::Null(_) => true,
+        Parameter::Text(s) => {
+            match cstring::cut(s.as_bytes()) {
+                Some(_) => false,
+                None => true,
+            }
+        }
+    }
+}
+
+/// Produce the storage for one present or NULL argument.
+/// No integer is converted through a floating-point value.
+#[total]
+fn encode<'a>(p: Parameter<'a>) -> Encoded<'a>
+    ensures {
+        result ≡ render p
+    }
+{
+    match p {
+        Parameter::Int2(n) => {
+            Encoded::Digits(integer_text(n as i64).into_bytes())
+        }
+        Parameter::Int4(n) => {
+            Encoded::Digits(integer_text(n as i64).into_bytes())
+        }
+        Parameter::Int8(n) => {
+            Encoded::Digits(integer_text(n).into_bytes())
+        }
+        Parameter::Bool(b) => Encoded::Literal(bool_text(b)),
+        Parameter::Text(s) => Encoded::Literal(s.as_bytes()),
+        Parameter::Null(_) => Encoded::Absent,
+    }
+}
+
+/// Derive the Parse OIDs and Bind storage together.
+///
+/// Refuse more than 65535 arguments or any Text containing NUL.
+/// An empty list is accepted. An empty Text is present.
+/// No partial result is returned on refusal.
+///
+/// For a successful call, TypedSafety.aligned establishes equal
+/// arity and the exact OID and nullable text value at every index,
+/// after applying views to the returned storage.
+///
+/// Message-size acceptance still belongs to parse and bind.
+/// This contract makes no assertion about the SQL or its meaning.
+#[total]
+pub fn parameters<'a>(
+    items: &[Parameter<'a>],
+) -> Option<(Vec<u32>, Vec<Encoded<'a>>)>
+    ensures {
+        result ≡ prepare items.now
+    }
+{
+    if items.len() > 65535 {
+        return None;
+    }
+
+    let mut ids = Vec::new();
+    let mut storage = Vec::new();
+
+    for &p in items {
+        if !allowed(p) {
+            return None;
+        }
+
+        ids.push(parameter_oid(p));
+        storage.push(encode(p));
+    }
+
+    Some((ids, storage))
+}
+
+/// Borrow one stored argument without copying its payload.
+#[total]
+fn borrow_one<'a>(
+    item: &'a Encoded<'a>,
+) -> Option<&'a [u8]>
+    ensures {
+        result ≡ view item.now
+    }
+{
+    match item {
+        Encoded::Absent => None,
+        Encoded::Literal(bytes) => Some(*bytes),
+        Encoded::Digits(bytes) => Some(bytes.as_slice()),
+    }
+}
+
+/// Obtain exactly the nullable byte slices accepted by bind.
+///
+/// The returned vector owns only its descriptors. Keep the
+/// storage returned by parameters alive through the Bind call.
+#[total]
+pub fn views<'a>(
+    storage: &'a [Encoded<'a>],
+) -> Vec<Option<&'a [u8]>>
+    ensures {
+        result ≡ lent storage.now
+    }
+{
+    let mut out = Vec::new();
+
+    for item in storage {
+        out.push(borrow_one(item));
+    }
+
+    out
+}

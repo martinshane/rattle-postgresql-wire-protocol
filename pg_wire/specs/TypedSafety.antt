@@ -1,0 +1,174 @@
+-- Independent per-parameter correspondence.
+--
+-- expected gives a PostgreSQL type OID and nullable byte
+-- representation together, directly from the original parameter.
+--
+-- It uses neither the implementation's type table nor its
+-- storage constructors or projection functions.
+--
+-- aligned connects this independent description to the actual
+-- outputs of parameters and views.
+
+from Prim.Native.Nat use suc, zero
+
+from Rattle.pg_wire.specs use Bytes, Param
+from Rattle.pg_wire.specs.Row use borrowed
+
+from Rattle.pg_wire.specs.Typed use
+    usable, clean, oid, render, view,
+    ids_of, cells, lent, prepare
+
+from Rattle.pg_wire.types use
+    Smallint, Integer, Bigint, Boolean, TextType,
+    Parameter, Int2, Int4, Int8, Bool as Flag, Text, Null,
+    Encoded
+
+from RattleGenerated.Prelude use
+    List, [], None, Some, false, length, refl, true,
+    ℕ, ◌∷◌, ◌≡◌, ◌≤◌
+
+from Rattle.core.specs.Numbers.Decimal use of_integer
+
+from native.List use get_elem?
+from std.Path use ap, subst₂, sym, ◌∙◌
+
+-- ---- Independent OID and value assignments
+
+abbrev pub expected : Parameter → ℕ × Param
+
+expected (Int2 x) = (21, borrowed (of_integer x))
+expected (Int4 x) = (23, borrowed (of_integer x))
+expected (Int8 x) = (20, borrowed (of_integer x))
+
+expected (Flag true) = (16, borrowed [ 116 ])
+expected (Flag false) = (16, borrowed [ 102 ])
+
+expected (Text s) = (25, Some s)
+
+expected (Null Smallint) = (21, None)
+expected (Null Integer) = (23, None)
+expected (Null Bigint) = (20, None)
+expected (Null Boolean) = (16, None)
+expected (Null TextType) = (25, None)
+
+-- This is the only proof that needs to inspect parameter variants.
+-- In particular, all five typed NULL cases are checked separately.
+
+pub one :
+    (p : Parameter)
+    → (oid p ≡ (expected p).0)
+      × (view (render p) ≡ (expected p).1)
+
+one (Int2 _) = (refl, refl)
+one (Int4 _) = (refl, refl)
+one (Int8 _) = (refl, refl)
+one (Flag true) = (refl, refl)
+one (Flag false) = (refl, refl)
+one (Text _) = (refl, refl)
+one (Null Smallint) = (refl, refl)
+one (Null Integer) = (refl, refl)
+one (Null Bigint) = (refl, refl)
+one (Null Boolean) = (refl, refl)
+one (Null TextType) = (refl, refl)
+
+-- ---- Structural properties of the whole mapping
+
+pub arity :
+    (ps : List Parameter)
+    → (length (ids_of ps) ≡ length ps)
+      × (length (lent (cells ps)) ≡ length ps)
+
+arity [] = (refl, refl)
+
+arity (_ ∷ ps) =
+    let later = arity ps in
+    (ap suc later.0, ap suc later.1)
+
+pub correspondence :
+    (ps : List Parameter) (i : ℕ) (p : Parameter)
+    → get_elem? ps i ≡ Some p
+    → (get_elem? (ids_of ps) i ≡ Some (expected p).0)
+      × (get_elem? (lent (cells ps)) i ≡ Some (expected p).1)
+
+correspondence [] _ _ h =
+    absurd (cc only h)
+
+correspondence (q ∷ ps) zero p h =
+    let same : q ≡ p = cc only h in
+
+    (ap (λ x. Some (oid x)) same
+        ∙ ap (λ n. Some n) (one p).0,
+
+     ap (λ x. Some (view (render x))) same
+        ∙ ap (λ v. Some v) (one p).1)
+
+correspondence (_ ∷ ps) (suc i) p h =
+    correspondence ps i p h
+
+-- The two outer Some constructors at a present empty value
+-- express a successful index lookup and a non-NULL field.
+-- A successful lookup of a SQL NULL instead returns Some None.
+
+abbrev pub Aligned :
+    List Parameter → List ℕ → List Param → Type 0
+
+Aligned ps ids values =
+    (length ids ≡ length ps)
+    × (length values ≡ length ps)
+    × ((i : ℕ) (p : Parameter)
+        → get_elem? ps i ≡ Some p
+        → (get_elem? ids i ≡ Some (expected p).0)
+          × (get_elem? values i ≡ Some (expected p).1))
+
+-- ---- Public composition theorem
+
+pub aligned :
+    (ps : List Parameter)
+    (ids : List ℕ)
+    (storage : List Encoded)
+    (values : List Param)
+    → prepare ps ≡ Some (ids, storage)
+    → values ≡ lent storage
+    → (length ps ≤ 65535)
+      × (clean ps ≡ true)
+      × Aligned ps ids values
+
+aligned ps ids storage values made lent_ok =
+    let ids_ok : ids ≡ ids_of ps =
+        grind only made in
+
+    let storage_ok : storage ≡ cells ps =
+        grind only made in
+
+    let values_ok : values ≡ lent (cells ps) =
+        lent_ok ∙ ap lent storage_ok in
+
+    let sizes = arity ps in
+
+    let together :
+        Aligned ps (ids_of ps) (lent (cells ps)) =
+        (sizes.0, sizes.1, correspondence ps) in
+
+    (grind only made,
+     grind only made,
+     subst₂ (Aligned ps)
+        (sym ids_ok)
+        (sym values_ok)
+        together)
+
+-- ---- Successful validation applies at every index
+
+pub every_usable :
+    (ps : List Parameter) (i : ℕ) (p : Parameter)
+    → clean ps ≡ true
+    → get_elem? ps i ≡ Some p
+    → usable p ≡ true
+
+every_usable [] _ _ _ h =
+    absurd (cc only h)
+
+every_usable (_ ∷ _) zero _ ok h =
+    grind only (ok, h)
+
+every_usable (_ ∷ ps) (suc i) p ok h =
+    every_usable ps i p (grind only ok) h

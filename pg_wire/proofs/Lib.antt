@@ -1,0 +1,26 @@
+-- Generated local obligations use arithmetic, list lengths and
+-- reassociation of the exact serialized byte sequence.
+--
+-- The independent framing theorems live in specs/Safety.antt.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod CString
+pub mod Scalar
+
+from Rattle.core.specs.Lemmas.Auto use with_powers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
+from std.List use append-nil, append_assoc
+from Rattle.pg_wire.specs.Row use header_equal, stopped_eq
+
+pub ruleset default_tactic =
+    (with_powers, append-nil, append_assoc)
+
+pub ruleset row-count_word-default_tactic = (with_powers, header_equal)
+pub ruleset row-length_word-default_tactic = (with_powers, header_equal)
+pub ruleset row-collect-default_tactic = (with_powers, stopped_eq)
+pub ruleset description-collect-default_tactic = (with_powers, stopped_eq)
+pub ruleset diagnostic-diagnostic_fields-default_tactic = (with_powers, stopped_eq, is_nil)
+pub ruleset control-ready_for_query-default_tactic = (with_powers, is_nil)
+pub ruleset scalar-read_bool-default_tactic = (with_powers, is_nil)

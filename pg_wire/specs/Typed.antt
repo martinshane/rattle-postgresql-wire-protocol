@@ -1,0 +1,120 @@
+-- Typed PostgreSQL parameters.
+--
+-- One parameter list determines the ordered Parse OIDs and
+-- the ordered storage supporting the Bind values.
+--
+-- The second operation only lends the storage. It cannot select
+-- another type, reformat an integer or change an argument's order.
+--
+-- Typed Text accepts UTF-8 strings without embedded NUL.
+-- The lower-level Bind primitive remains byte-preserving.
+
+from Rattle.pg_wire.specs use Bytes, Param
+from Rattle.pg_wire.specs.Row use borrowed
+from Rattle.pg_wire.specs.CString use cut
+from Rattle.pg_wire.specs.Scalar use truth
+
+from Rattle.pg_wire.types use
+    PgType, Smallint, Integer, Bigint, Boolean, TextType,
+    Parameter, Int2, Int4, Int8, Bool as Flag, Text, Null,
+    Encoded, Absent, Literal, Digits
+
+from RattleGenerated.Prelude use
+    Bool, List, [], Option, None, Some,
+    cond, false, leb, length, true, ℕ,
+    ◌&&◌, ◌∷◌
+
+from Rattle.core.specs.Numbers.Decimal use of_integer
+from RattleOwnership.References use RefValue
+
+-- ---- The supported built-in types
+
+abbrev pub type_oid : PgType → ℕ
+type_oid Smallint = 21
+type_oid Integer = 23
+type_oid Bigint = 20
+type_oid Boolean = 16
+type_oid TextType = 25
+
+abbrev pub kind : Parameter → PgType
+kind (Int2 _) = Smallint
+kind (Int4 _) = Integer
+kind (Int8 _) = Bigint
+kind (Flag _) = Boolean
+kind (Text _) = TextType
+kind (Null t) = t
+
+abbrev pub oid : Parameter → ℕ
+oid p = type_oid (kind p)
+
+-- ---- Text validation
+
+abbrev pub usable : Parameter → Bool
+
+usable (Int2 _) = true
+usable (Int4 _) = true
+usable (Int8 _) = true
+usable (Flag _) = true
+usable (Null _) = true
+
+usable (Text s) =
+    elim (cut s.now) [
+      | None ↦ true
+      | Some _ ↦ false
+    ]
+
+abbrev pub clean : List Parameter → Bool
+clean [] = true
+clean (p ∷ ps) = usable p && clean ps
+
+-- ---- Bind storage
+
+abbrev pub literal : Bytes → Encoded
+literal xs =
+    let reference : RefValue Bytes =
+        record { now = xs } in
+    Literal reference
+
+abbrev pub render : Parameter → Encoded
+
+render (Int2 n) = Digits (of_integer n)
+render (Int4 n) = Digits (of_integer n)
+render (Int8 n) = Digits (of_integer n)
+render (Flag b) = literal (truth b)
+render (Text s) = Literal s
+render (Null _) = Absent
+
+-- A literal's original reference is retained. The byte vector
+-- in Digits supplies a new borrowed reference to its contents.
+
+abbrev pub view : Encoded → Param
+view Absent = None
+view (Literal s) = Some s
+view (Digits xs) = borrowed xs
+
+-- ---- Whole parameter lists
+
+abbrev pub ids_of : List Parameter → List ℕ
+ids_of [] = []
+ids_of (p ∷ ps) = oid p ∷ ids_of ps
+
+abbrev pub cells : List Parameter → List Encoded
+cells [] = []
+cells (p ∷ ps) = render p ∷ cells ps
+
+abbrev pub lent : List Encoded → List Param
+lent [] = []
+lent (item ∷ rest) = view item ∷ lent rest
+
+abbrev pub Plan : Type 0
+Plan = Option (List ℕ × List Encoded)
+
+abbrev pub prepare : List Parameter → Plan
+
+prepare ps =
+    let pair : List ℕ × List Encoded =
+        (ids_of ps, cells ps) in
+
+    cond (leb (length ps) 65535 && clean ps)
+        (Some pair)
+        None

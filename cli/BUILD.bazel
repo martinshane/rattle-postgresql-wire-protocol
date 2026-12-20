@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# A linked consumer of the public wire API.
+# No foreign dependencies, unproved modules or additional axioms.
+
+rattle_binary(
+    name = "pg_cli",
+    deps = [
+        "//pg_wire:pg_wire",
+        "@rattle//library/std",
+    ],
+)

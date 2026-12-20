@@ -1,0 +1,227 @@
+//! Bounded PostgreSQL protocol 3.0 wire primitives.
+//!
+//! This crate operates on bytes. Its functions perform no network IO.
+//!
+//! The message cap counts the four-byte length and the body.
+//! A tagged message occupies one additional byte for its tag.
+//!
+//! The caller owns the input buffer and is responsible for aggregate
+//! buffering, row counts, connection state and transport policy.
+//!
+//! Framing accepts arbitrary tags. Interpretation of a particular
+//! message's body belongs to its message-specific decoder.
+//!
+//! Startup packets use a different envelope and are outside frame().
+
+#![targets("x86_64-linux")]
+
+mod bind;
+mod control;
+mod cstring;
+mod description;
+mod diagnostic;
+mod frame;
+mod frontend;
+mod query;
+mod row;
+mod scalar;
+mod typed;
+mod values;
+
+#[cfg(test)]
+mod backend_tests;
+#[cfg(test)]
+mod bind_tests;
+#[cfg(test)]
+mod frontend_tests;
+#[cfg(test)]
+mod row_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod typed_tests;
+
+pub use bind::bind;
+pub use control::{acknowledgement, command_complete, ready_for_query};
+pub use description::row_description;
+pub use diagnostic::{diagnostic_field, diagnostic_fields};
+pub use frame::frame;
+pub use frontend::{close, describe, execute, parse, sync, terminate};
+pub use query::query;
+pub use row::data_row;
+pub use scalar::{bool_text, integer_text, read_bool, read_i16, read_i32, read_i64};
+pub use typed::{parameters, views};
+pub use values::measure_values;
+
+/// Maximum accepted declared message length, in bytes.
+pub const MAX_MESSAGE: usize = 1048576;
+
+/// Recommended caller cap.
+pub const DEFAULT_CAP: usize = MAX_MESSAGE;
+
+/// The result of inspecting the first tagged message in a buffer.
+#[derive(Drop)]
+pub enum Scan {
+    /// Additional bytes needed to complete the five-byte header,
+    /// or to complete a valid message whose header is available.
+    ///
+    /// No bytes have been consumed.
+    Need(usize),
+
+    /// The complete header declares an invalid or excessive length.
+    ///
+    /// No bytes have been consumed.
+    Bad,
+
+    /// The first message's tag and exclusive ending offset.
+    ///
+    /// The body is input[5..end].
+    /// The remaining stream is input[end..].
+    Whole(u8, usize),
+}
+
+/// PostgreSQL type supplied even when the value is NULL.
+#[derive(Clone, Copy)]
+pub enum PgType {
+    Smallint,
+    Integer,
+    Bigint,
+    Boolean,
+    TextType,
+}
+
+/// Text uses the UTF-8 client encoding.
+#[derive(Clone, Copy)]
+pub enum Parameter<'a> {
+    Int2(i16),
+    Int4(i32),
+    Int8(i64),
+    Bool(bool),
+    Text(&'a str),
+    Null(PgType),
+}
+
+/// Storage for Bind. Keep it alive while using views().
+#[derive(Drop)]
+pub enum Encoded<'a> {
+    Absent,
+    Literal(&'a [u8]),
+    Digits(Vec<u8>),
+}
+
+/// The named object selected by Describe or Close.
+#[derive(Clone, Copy)]
+pub enum ObjectKind {
+    Statement,
+    Portal,
+}
+
+/// Extended-query frontend errors. All offsets are zero-based
+/// within the indicated input string. Refusals preserve out.
+#[derive(Drop)]
+pub enum FrontendError {
+    /// More than 65535 type OIDs in Parse.
+    TypeCount,
+    /// Declared length exceeds either cap.
+    MessageTooLarge,
+    /// First NUL in the statement, portal or selected object name.
+    NameNul(usize),
+    /// First NUL in the Parse query text.
+    SqlNul(usize),
+    /// Execute row limit exceeds the nonnegative Int32 range.
+    InvalidRowLimit,
+}
+
+/// A refused Query message.
+#[derive(Drop)]
+pub enum EncodeError {
+    /// The declared length exceeds either cap.
+    TooLong,
+
+    /// The zero-based position of the first embedded NUL.
+    EmbeddedNul(usize),
+}
+
+/// A Bind refusal leaves the destination bytes unchanged.
+#[derive(Drop)]
+pub enum BindError {
+    /// More than 65535 parameters.
+    TooManyParams,
+    /// The declared message length exceeds either cap.
+    TooLarge,
+    /// First NUL byte offset in the portal name.
+    PortalNul(usize),
+    /// First NUL byte offset in the statement name.
+    StatementNul(usize),
+}
+
+/// DataRow errors carry zero-based offsets into the body.
+#[derive(Drop)]
+pub enum RowError {
+    /// First byte beyond the standalone body ceiling.
+    BodyLimit(usize),
+    /// Start of the missing or incomplete count word.
+    ShortCount(usize),
+    /// Start of the count word exceeding the caller limit.
+    ColumnLimit(usize),
+    /// Start of an incomplete or missing field length.
+    ShortLength(usize),
+    /// Start of a negative length other than the NULL sentinel.
+    NegativeLength(usize),
+    /// Start of a length word claiming more bytes than remain.
+    ShortValue(usize),
+    /// First unconsumed byte after the advertised columns.
+    Trailing(usize),
+}
+
+/// Metadata for one RowDescription field. The name borrows the body.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Column<'a> {
+    pub name: &'a [u8],
+    pub table_oid: u32,
+    pub attribute: i16,
+    pub type_oid: u32,
+    pub type_size: i16,
+    pub modifier: i32,
+    pub format: u16,
+}
+
+#[derive(Drop, PartialEq)]
+pub enum Transaction {
+    Idle,
+    InTransaction,
+    Failed,
+}
+
+#[derive(Drop, PartialEq)]
+pub enum Ack {
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    NoData,
+    EmptyQueryResponse,
+    PortalSuspended,
+}
+
+/// Offsets are zero-based within the body except UnknownAck,
+/// whose zero denotes the frame tag.
+#[derive(Drop)]
+pub enum BackendError {
+    BodyTooLarge(usize),
+    MissingStatus(usize),
+    InvalidStatus(usize),
+    UnknownAck(usize),
+    ExtraBytes(usize),
+    /// Start of the string lacking a terminating zero.
+    Unterminated(usize),
+    /// End of input where the final code byte was expected.
+    MissingTerminator(usize),
+    EmptyFields(usize),
+    /// Count word in T or first excess field code in E/N.
+    TooManyFields(usize),
+    MissingCount(usize),
+    /// Start of the incomplete 18-byte metadata.
+    ShortMetadata(usize),
+    /// Start of the unsupported format word.
+    BadFormat(usize),
+}

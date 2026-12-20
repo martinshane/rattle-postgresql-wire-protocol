@@ -1,0 +1,262 @@
+//! Frontend fixtures with independent expectations from
+//! tests/vectors.py.
+//!
+//! Each call begins with an existing nonempty prefix.
+//! Success checks the entire appended message and its frame.
+//! Refusal checks the error, its offset and the unchanged prefix.
+
+use crate::{FrontendError, ObjectKind, Scan};
+use crate::{close, describe, execute, frame, parse, sync, terminate};
+
+fn start() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"\xa5\x00\x5a");
+    out
+}
+
+fn check(
+    tag: u8,
+    cap: usize,
+    bytes: &[u8],
+    got: Result<(), FrontendError>,
+    want: Result<&[u8], FrontendError>,
+) {
+    let prefix: &[u8] = b"\xa5\x00\x5a";
+
+    assert!(bytes.len() >= prefix.len());
+
+    let (kept, wire) = bytes.split_at(prefix.len());
+
+    assert!(kept == prefix);
+
+    match (got, want) {
+        (Ok(_), Ok(expected)) => {
+            assert!(wire == expected);
+
+            match frame(wire, cap) {
+                Scan::Whole(actual, end) => {
+                    assert!(actual == tag);
+                    assert!(end == wire.len());
+                }
+                _ => panic!(),
+            }
+        }
+        (Err(actual), Err(expected)) => {
+            assert!(wire.len() == 0);
+
+            match (actual, expected) {
+                (FrontendError::TypeCount, FrontendError::TypeCount) => {}
+                (
+                    FrontendError::MessageTooLarge,
+                    FrontendError::MessageTooLarge,
+                ) => {}
+                (FrontendError::NameNul(a), FrontendError::NameNul(b)) => {
+                    assert!(a == b);
+                }
+                (FrontendError::SqlNul(a), FrontendError::SqlNul(b)) => {
+                    assert!(a == b);
+                }
+                (
+                    FrontendError::InvalidRowLimit,
+                    FrontendError::InvalidRowLimit,
+                ) => {}
+                _ => panic!(),
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+fn parsing(
+    statement: &[u8],
+    sql: &[u8],
+    ids: &[u32],
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    let mut out = start();
+    let got = parse(statement, sql, ids, cap, &mut out);
+    check(b'P', cap, out.as_slice(), got, want);
+}
+
+fn named(
+    tag: u8,
+    kind: ObjectKind,
+    name: &[u8],
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    let mut out = start();
+
+    let got = if tag == b'D' {
+        describe(kind, name, cap, &mut out)
+    } else {
+        assert!(tag == b'C');
+        close(kind, name, cap, &mut out)
+    };
+
+    check(tag, cap, out.as_slice(), got, want);
+}
+
+fn executing(
+    portal: &[u8],
+    rows: u32,
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    let mut out = start();
+    let got = execute(portal, rows, cap, &mut out);
+    check(b'E', cap, out.as_slice(), got, want);
+}
+
+fn fixed(
+    tag: u8,
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    let mut out = start();
+
+    let got = if tag == b'S' {
+        sync(cap, &mut out)
+    } else {
+        assert!(tag == b'X');
+        terminate(cap, &mut out)
+    };
+
+    check(tag, cap, out.as_slice(), got, want);
+}
+
+// The successful count boundary has a literal nine-byte prefix.
+// Its remaining bytes are four all-ones bytes for every OID.
+
+fn many(
+    n: usize,
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    assert!(n <= 65536);
+
+    let mut ids: Vec<u32> = Vec::new();
+    ids.extend_with_copies(4294967295, n);
+
+    match want {
+        Ok(head) => {
+            let mut expected = Vec::new();
+            expected.extend_from_bytes(head);
+            expected.extend_with_copies(255, 4 * n);
+
+            parsing(b"", b"", ids.as_slice(), cap, Ok(expected.as_slice()));
+        }
+        Err(e) => {
+            parsing(b"", b"", ids.as_slice(), cap, Err(e));
+        }
+    }
+}
+
+// The large fixtures exercise the library ceiling with a caller
+// budget one byte larger. Reconstruct the entire expected packet
+// from a literal prefix, a repeated run and a literal suffix.
+
+fn long_case(
+    tag: u8,
+    value: &[u8],
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+) {
+    if tag == b'P' {
+        parsing(b"", value, &[], cap, want);
+        return;
+    }
+
+    if tag == b'E' {
+        executing(value, 2147483647, cap, want);
+        return;
+    }
+
+    named(tag, ObjectKind::Portal, value, cap, want);
+}
+
+fn large(
+    tag: u8,
+    n: usize,
+    cap: usize,
+    want: Result<&[u8], FrontendError>,
+    tail: &[u8],
+) {
+    let mut value = Vec::new();
+    value.extend_with_copies(b'x', n);
+
+    match want {
+        Ok(head) => {
+            let mut expected = Vec::new();
+            expected.extend_from_bytes(head);
+            expected.extend_with_copies(b'x', n);
+            expected.extend_from_bytes(tail);
+
+            long_case(tag, value.as_slice(), cap, Ok(expected.as_slice()));
+        }
+        Err(e) => {
+            long_case(tag, value.as_slice(), cap, Err(e));
+        }
+    }
+}
+
+#[test]
+fn frontend_catalog() {
+    // BEGIN VECTORS
+    parsing(b"", b"", &[], 8, Ok(b"P\x00\x00\x00\x08\x00\x00\x00\x00"));
+    parsing(b"", b"", &[], 7, Err(FrontendError::MessageTooLarge));
+    parsing(b"", b"select $1", &[], 17, Ok(b"P\x00\x00\x00\x11\x00select $1\x00\x00\x00"));
+    parsing(b"q", b"select $1", &[23], 22, Ok(b"P\x00\x00\x00\x16q\x00select $1\x00\x00\x01\x00\x00\x00\x17"));
+    parsing(b"q", b"select $1", &[23], 21, Err(FrontendError::MessageTooLarge));
+    parsing(b"ab", b"x", &[0, 16, 21, 23, 20, 25], 35, Ok(b"P\x00\x00\x00#ab\x00x\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x15\x00\x00\x00\x17\x00\x00\x00\x14\x00\x00\x00\x19"));
+    parsing(b"s", b"", &[16909060, 2147483648, 4294967295], 21, Ok(b"P\x00\x00\x00\x15s\x00\x00\x00\x03\x01\x02\x03\x04\x80\x00\x00\x00\xff\xff\xff\xff"));
+    parsing(b"a\x00b\x00", b"\x00", &[], 13, Err(FrontendError::NameNul(1)));
+    parsing(b"", b"xy\x00z\x00", &[], 13, Err(FrontendError::SqlNul(2)));
+    parsing(b"\x00", b"\x00", &[], 9, Err(FrontendError::MessageTooLarge));
+    parsing(b"\x00", b"", &[], 9, Err(FrontendError::NameNul(0)));
+    many(65535, 262148, Ok(b"P\x00\x04\x00\x04\x00\x00\xff\xff"));
+    many(65535, 262147, Err(FrontendError::MessageTooLarge));
+    many(65536, 1048576, Err(FrontendError::TypeCount));
+    many(65536, 0, Err(FrontendError::TypeCount));
+    named(68, ObjectKind::Statement, b"", 6, Ok(b"D\x00\x00\x00\x06S\x00"));
+    named(68, ObjectKind::Portal, b"", 6, Ok(b"D\x00\x00\x00\x06P\x00"));
+    named(68, ObjectKind::Statement, b"foo", 9, Ok(b"D\x00\x00\x00\x09Sfoo\x00"));
+    named(68, ObjectKind::Portal, b"ab", 8, Ok(b"D\x00\x00\x00\x08Pab\x00"));
+    named(68, ObjectKind::Portal, b"ab", 7, Err(FrontendError::MessageTooLarge));
+    named(68, ObjectKind::Statement, b"a\x00b\x00", 10, Err(FrontendError::NameNul(1)));
+    named(68, ObjectKind::Portal, b"\x00", 6, Err(FrontendError::MessageTooLarge));
+    named(67, ObjectKind::Statement, b"", 6, Ok(b"C\x00\x00\x00\x06S\x00"));
+    named(67, ObjectKind::Portal, b"", 6, Ok(b"C\x00\x00\x00\x06P\x00"));
+    named(67, ObjectKind::Statement, b"foo", 9, Ok(b"C\x00\x00\x00\x09Sfoo\x00"));
+    named(67, ObjectKind::Portal, b"ab", 8, Ok(b"C\x00\x00\x00\x08Pab\x00"));
+    named(67, ObjectKind::Portal, b"ab", 7, Err(FrontendError::MessageTooLarge));
+    named(67, ObjectKind::Statement, b"a\x00b\x00", 10, Err(FrontendError::NameNul(1)));
+    named(67, ObjectKind::Portal, b"\x00", 6, Err(FrontendError::MessageTooLarge));
+    executing(b"", 0, 9, Ok(b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"));
+    executing(b"", 0, 8, Err(FrontendError::MessageTooLarge));
+    executing(b"p", 1, 10, Ok(b"E\x00\x00\x00\x0ap\x00\x00\x00\x00\x01"));
+    executing(b"xy", 16909060, 11, Ok(b"E\x00\x00\x00\x0bxy\x00\x01\x02\x03\x04"));
+    executing(b"", 2147483647, 9, Ok(b"E\x00\x00\x00\x09\x00\x7f\xff\xff\xff"));
+    executing(b"", 2147483648, 9, Err(FrontendError::InvalidRowLimit));
+    executing(b"\x00", 4294967295, 0, Err(FrontendError::InvalidRowLimit));
+    executing(b"xy\x00z\x00", 2, 14, Err(FrontendError::NameNul(2)));
+    executing(b"\x00", 2, 9, Err(FrontendError::MessageTooLarge));
+    fixed(83, 0, Err(FrontendError::MessageTooLarge));
+    fixed(83, 3, Err(FrontendError::MessageTooLarge));
+    fixed(83, 4, Ok(b"S\x00\x00\x00\x04"));
+    fixed(83, 1048577, Ok(b"S\x00\x00\x00\x04"));
+    fixed(88, 0, Err(FrontendError::MessageTooLarge));
+    fixed(88, 3, Err(FrontendError::MessageTooLarge));
+    fixed(88, 4, Ok(b"X\x00\x00\x00\x04"));
+    fixed(88, 1048577, Ok(b"X\x00\x00\x00\x04"));
+    large(80, 1048568, 1048577, Ok(b"P\x00\x10\x00\x00\x00"), b"\x00\x00\x00");
+    large(80, 1048569, 1048577, Err(FrontendError::MessageTooLarge), b"");
+    large(68, 1048570, 1048577, Ok(b"D\x00\x10\x00\x00P"), b"\x00");
+    large(68, 1048571, 1048577, Err(FrontendError::MessageTooLarge), b"");
+    large(67, 1048570, 1048577, Ok(b"C\x00\x10\x00\x00P"), b"\x00");
+    large(67, 1048571, 1048577, Err(FrontendError::MessageTooLarge), b"");
+    large(69, 1048567, 1048577, Ok(b"E\x00\x10\x00\x00"), b"\x00\x7f\xff\xff\xff");
+    large(69, 1048568, 1048577, Err(FrontendError::MessageTooLarge), b"");
+    // END VECTORS
+}

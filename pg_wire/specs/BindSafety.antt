@@ -1,0 +1,291 @@
+-- Structural properties of a successfully appended Bind.
+--
+-- Values and ValueBlock describe the independent wire grammar.
+-- Neither definition uses field, encoded, block, fields or payload.
+--
+-- Complete uses the independent tagged-message grammar from Safety.
+-- It fixes the tag, name delimiters and both format-code counts.
+--
+-- The final theorem identifies the new message by dropping exactly
+-- the original output length. The prefix is proved unchanged.
+
+from Rattle.pg_wire.specs use
+    Bytes, Param, fields, fits, measured, declared
+
+from Rattle.pg_wire.specs.Bind use
+    Writes, encoded, block, size, packet
+
+from Rattle.pg_wire.specs.Safety use
+    Frame, number, be16_again, be32_again
+
+from RattleGenerated.Prelude use
+    List, [], None, Some, Ok,
+    cond, drop, leb, length, refl, take, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.core.specs.Numbers.Bits use
+    big_endian, of_big_endian
+
+from Rattle.std.specs.System.Path.Parts use Lacks
+from Rattle.std.specs.System.Path.Lemmas use lacks_all
+
+from native.List use
+    length-append, take_left, drop_left
+
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Independent nullable-value grammar
+
+-- The empty list consumes exactly the empty byte sequence.
+--
+-- A NULL consumes exactly four all-ones bytes.
+--
+-- A present field consumes exactly four length bytes and the
+-- complete payload specified by the corresponding borrowed value.
+-- The decoded length must fit a nonnegative signed Int32.
+
+abbrev pub Values : List Param → Bytes → Type 0
+
+Values [] xs = xs ≡ []
+
+Values (None ∷ ps) xs =
+    (rest : Bytes)
+    × (xs ≡ 255 ∷ 255 ∷ 255 ∷ 255 ∷ rest)
+    × Values ps rest
+
+Values (Some b ∷ ps) xs =
+    (h : Bytes)
+    × (rest : Bytes)
+    × (length h ≡ 4)
+    × (number 0 h ≡ length b.now)
+    × (length b.now < 2147483648)
+    × (xs ≡ h ++ (b.now ++ rest))
+    × Values ps rest
+
+-- The count is read independently as two base-256 digits.
+-- The recursive grammar accounts for all remaining bytes.
+
+abbrev pub ValueBlock : List Param → Bytes → Type 0
+ValueBlock ps xs =
+    (count : Bytes)
+    × (rest : Bytes)
+    × (length count ≡ 2)
+    × (number 0 count ≡ length ps)
+    × (length ps ≤ 65535)
+    × (xs ≡ count ++ rest)
+    × Values ps rest
+
+-- ---- Independent Bind layout
+
+-- Between portal and statement there is one String terminator.
+-- After statement come its terminator and two zero format bytes.
+-- After the value block come the two zero result-format bytes.
+
+abbrev pub text_body : Bytes → Bytes → Bytes → Bytes
+text_body portal statement vs =
+    portal ++ (0 ∷ (statement ++
+        (0 ∷ 0 ∷ 0 ∷ (vs ++ [ 0, 0 ]))))
+
+abbrev pub Complete :
+    ℕ → Bytes → Bytes → List Param → Bytes → Type 0
+
+Complete cap portal statement ps wire =
+    (vs : Bytes)
+    × ValueBlock ps vs
+    × Lacks 0 portal
+    × Lacks 0 statement
+    × Frame cap 66 wire (text_body portal statement vs) []
+    × (declared wire ≡ length wire - 1)
+
+-- ---- Fixed-width arithmetic bridges
+
+-- These relate the independently accumulated digits to the
+-- existing fixed-width inverse theorems.
+
+read_count :
+    (n : ℕ)
+    → n ≤ 65535
+    → number 0 (big_endian 2 n) ≡ n
+
+read_count n bound =
+    let h = big_endian 2 n in
+    let same : number 0 h ≡ of_big_endian h =
+        omega only in
+    same ∙ be16_again n (omega only bound)
+
+read_length :
+    (n : ℕ)
+    → n ≤ 1048576
+    → number 0 (big_endian 4 n) ≡ n
+
+read_length n bound =
+    let h = big_endian 4 n in
+    let same : number 0 h ≡ of_big_endian h =
+        omega only in
+    same ∙ be32_again n (omega only bound)
+
+-- ---- Exact measurement
+
+-- These equalities hold for every mathematical input list.
+-- The count and length range checks enter the grammar proofs below.
+
+pub encoded_size :
+    (ps : List Param)
+    → length (encoded ps) ≡ fields ps
+
+encoded_size [] = refl
+
+encoded_size (None ∷ ps) =
+    omega only (encoded_size ps)
+
+encoded_size (Some b ∷ ps) =
+    omega only (encoded_size ps, length-append b.now (encoded ps))
+
+pub block_size :
+    (ps : List Param)
+    → length (block ps) ≡ 2 + fields ps
+
+block_size ps = omega only (encoded_size ps)
+
+-- The measurement contract from session 1 is precisely a bounded
+-- measurement of the bytes produced by the value-block specification.
+
+pub measured_bytes :
+    (cap : ℕ) (ps : List Param)
+    → measured cap ps
+        ≡ cond (leb (length ps) 65535 && fits cap (length (block ps)))
+            (Some (length (block ps)))
+            None
+
+measured_bytes cap ps =
+    ap (λ (n : ℕ).
+        cond (leb (length ps) 65535 && fits cap n)
+            (Some n)
+            None)
+        (sym (block_size ps))
+
+-- ---- Structural nullable-field decomposition
+
+pub values_safe :
+    (ps : List Param)
+    → fields ps ≤ 1048576
+    → Values ps (encoded ps)
+
+values_safe [] _ = refl
+
+values_safe (None ∷ ps) bound =
+    (encoded ps,
+     refl,
+     values_safe ps (omega only bound))
+
+values_safe (Some b ∷ ps) bound =
+    let h = big_endian 4 (length b.now) in
+    (h,
+     encoded ps,
+     refl,
+     read_length (length b.now) (omega only bound),
+     omega only bound,
+     append_assoc h b.now (encoded ps),
+     values_safe ps (omega only bound))
+
+pub block_safe :
+    (ps : List Param)
+    → length ps ≤ 65535
+    → fields ps ≤ 1048576
+    → ValueBlock ps (block ps)
+
+block_safe ps count bound =
+    (big_endian 2 (length ps),
+     encoded ps,
+     refl,
+     read_count (length ps) count,
+     count,
+     refl,
+     values_safe ps bound)
+
+-- ---- Exact envelope length
+
+-- This calculation starts from the independent layout and counts
+-- its components. In particular the two count words for formats
+-- contribute four bytes even though both counts are zero.
+
+pub size_agrees :
+    (portal statement : Bytes) (ps : List Param)
+    → size portal statement ps
+        ≡ 4 + length (text_body portal statement (block ps))
+
+size_agrees portal statement ps =
+    let vs = block ps in
+    let tail = vs ++ [ 0, 0 ] in
+    let named = statement ++ (0 ∷ 0 ∷ 0 ∷ tail) in
+
+    omega only (
+        block_size ps,
+        length-append vs [ 0, 0 ],
+        length-append statement (0 ∷ 0 ∷ 0 ∷ tail),
+        length-append portal (0 ∷ named))
+
+-- ---- The public append theorem
+
+-- A successful call preserves the entire pre-existing prefix.
+-- Dropping precisely that prefix leaves one complete Bind message.
+-- Complete also establishes the exact unconsumed end of its values
+-- and the equality between its declared length and wire length - 1.
+
+pub bind_safe :
+    (cap : ℕ) (portal statement : Bytes) (ps : List Param)
+    (before after : Bytes)
+    → Writes cap portal statement ps before after (Ok tt)
+    → (take (length before) after ≡ before)
+      × Complete cap portal statement ps
+          (drop (length before) after)
+
+bind_safe cap portal statement ps before after p =
+    let n = size portal statement ps in
+    let h = big_endian 4 n in
+    let vs = block ps in
+    let content = text_body portal statement vs in
+    let wire = drop (length before) after in
+
+    let prefix : take (length before) after ≡ before =
+        ap (λ xs. take (length before) xs) p.5
+        ∙ take_left before (packet portal statement ps) in
+
+    let exact : wire ≡ 66 ∷ (h ++ content) =
+        ap (λ xs. drop (length before) xs) p.5
+        ∙ drop_left before (packet portal statement ps) in
+
+    let used : n ≡ 4 + length content =
+        size_agrees portal statement ps in
+
+    let framed : wire ≡ 66 ∷ (h ++ (content ++ [])) =
+        exact
+        ∙ ap (λ xs. 66 ∷ (h ++ xs)) (sym (append-nil content)) in
+
+    let decoded : number 0 h ≡ 4 + length content =
+        read_length n p.2 ∙ used in
+
+    let reported : declared wire ≡ n =
+        ap declared exact
+        ∙ be32_again n (omega only p.2) in
+
+    let wire_size : length wire ≡ length (66 ∷ (h ++ content)) =
+        ap (λ (xs : Bytes). length xs) exact in
+
+    let actual : declared wire ≡ length wire - 1 =
+        omega only (reported, wire_size, used) in
+
+    (prefix,
+     (vs,
+      block_safe ps p.0 (omega only p.2),
+      lacks_all 0 portal p.3,
+      lacks_all 0 statement p.4,
+      (h,
+       refl,
+       framed,
+       decoded,
+       omega only (used, p.1),
+       omega only (used, p.2)),
+      actual))

@@ -1,0 +1,346 @@
+//! Decode the deliberately small response language used by the
+//! interoperability fixture.
+//!
+//! Success is exactly T D C Z or 1 2 T D C Z.
+//! Error recovery is exactly E Z.
+//!
+//! Every accepted packet is inspected at every strict prefix and
+//! again at its complete length. The complete response must end
+//! immediately after an idle ReadyForQuery.
+//!
+//! The report is ASCII. A present field begins with '=' followed
+//! by lowercase hexadecimal. A NULL field is a single '-'.
+//!
+//! Column types and formats come from RowDescription. Present
+//! scalar values must pass the corresponding strict reader.
+
+use core::str::from_utf8;
+
+use pg_wire::{Ack, BackendError, DEFAULT_CAP, Scan, Transaction};
+use pg_wire::{frame, acknowledgement, ready_for_query};
+use pg_wire::{row_description, data_row, command_complete};
+use pg_wire::{diagnostic_fields, diagnostic_field};
+use pg_wire::{read_i16, read_i32, read_i64, read_bool};
+use pg_wire::{integer_text, bool_text};
+
+#[total]
+fn digit(n: u8) -> u8
+    requires {
+        n < 16
+    }
+    ensures {
+        result ≡ specs.digit n
+    }
+{
+    if n < 10 {
+        return 48 + n;
+    }
+
+    87 + n
+}
+
+#[total]
+fn octet(b: u8, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ specs.pair b
+    }
+{
+    out.push(digit(b / 16));
+    out.push(digit(b % 16));
+}
+
+/// Append exactly two lowercase hexadecimal characters per byte.
+#[total]
+pub(crate) fn hex(xs: &[u8], out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ specs.spelled xs.now
+    }
+{
+    for &b in xs {
+        octet(b, out);
+    }
+}
+
+#[total]
+fn supported(oid: u32) -> bool
+    ensures {
+        result ≡ specs.supported oid
+    }
+{
+    oid == 16 || oid == 20 || oid == 21 || oid == 23 || oid == 25
+}
+
+/// Inspect a complete packet at every possible split.
+///
+/// Before the header completes, Need refers to the remaining header.
+/// After that point, Need refers to the remaining complete message.
+#[total]
+fn splits(packet: &[u8]) -> bool {
+    let Scan::Whole(_, end) = frame(packet, DEFAULT_CAP) else {
+        return false;
+    };
+
+    if end != packet.len() {
+        return false;
+    }
+
+    for i in 0..packet.len() {
+        if i >= packet.len() {
+            return false;
+        }
+
+        let prefix = packet.split_at(i).0;
+
+        let Scan::Need(missing) = frame(prefix, DEFAULT_CAP) else {
+            return false;
+        };
+
+        let want = if i < 5 {
+            5 - i
+        } else {
+            packet.len() - i
+        };
+
+        if missing != want {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[total]
+fn take<'a>(
+    stream: &'a [u8],
+    expected: u8,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let Scan::Whole(tag, end) = frame(stream, DEFAULT_CAP) else {
+        return None;
+    };
+
+    if tag != expected || end > stream.len() {
+        return None;
+    }
+
+    let (packet, rest) = stream.split_at(end);
+
+    if packet.len() < 5 {
+        return None;
+    }
+
+    if !splits(packet) {
+        return None;
+    }
+
+    Some((packet.split_at(5).1, rest))
+}
+
+#[total]
+fn idle(stream: &[u8]) -> Option<()> {
+    let (status, rest) = take(stream, b'Z')?;
+
+    let Ok(Transaction::Idle) = ready_for_query(status) else {
+        return None;
+    };
+
+    if rest.len() != 0 {
+        return None;
+    }
+
+    Some(())
+}
+
+/// A separate control for the empty ReadyForQuery comparison.
+/// A legitimate idle status cannot produce this result.
+#[total]
+pub(crate) fn empty_ready(
+    stream: &[u8],
+) -> Option<Vec<u8>> {
+    let (body, rest) = take(stream, b'Z')?;
+
+    if rest.len() != 0 {
+        return None;
+    }
+
+    let Err(BackendError::MissingStatus(at)) =
+        ready_for_query(body)
+    else {
+        return None;
+    };
+
+    if at != 0 {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"MissingStatus(0)\n");
+    Some(out)
+}
+
+#[total]
+fn error(stream: &[u8]) -> Option<Vec<u8>> {
+    let (body, rest) = take(stream, b'E')?;
+    let fields = diagnostic_fields(body, 64).ok()?;
+    let items = fields.as_slice();
+
+    let severity = diagnostic_field(items, b'S')?;
+    let state = diagnostic_field(items, b'C')?;
+    let message = diagnostic_field(items, b'M')?;
+
+    if severity.len() == 0 || message.len() == 0 {
+        return None;
+    }
+
+    if state.len() != 5 {
+        return None;
+    }
+
+    idle(rest)?;
+
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"E ");
+    hex(state, &mut out);
+    out.extend_from_bytes(b"\nZ I\n");
+
+    Some(out)
+}
+
+/// Recover a typed value and print its canonical byte representation.
+///
+/// Text must be valid UTF-8. It is kept byte-for-byte.
+#[total]
+fn present(
+    oid: u32,
+    raw: &[u8],
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if oid == 21 {
+        let n = read_i16(raw)?;
+        let text = integer_text(n as i64);
+        hex(text.as_bytes(), out);
+        return Some(());
+    }
+
+    if oid == 23 {
+        let n = read_i32(raw)?;
+        let text = integer_text(n as i64);
+        hex(text.as_bytes(), out);
+        return Some(());
+    }
+
+    if oid == 20 {
+        let n = read_i64(raw)?;
+        let text = integer_text(n);
+        hex(text.as_bytes(), out);
+        return Some(());
+    }
+
+    if oid == 16 {
+        let flag = read_bool(raw)?;
+        hex(bool_text(flag), out);
+        return Some(());
+    }
+
+    if oid == 25 {
+        let text = from_utf8(raw).ok()?;
+        hex(text.as_bytes(), out);
+        return Some(());
+    }
+
+    None
+}
+
+/// Decode one row, including a possible zero-column row.
+#[total]
+fn success(
+    stream: &[u8],
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let (meta, a) = take(stream, b'T')?;
+    let columns = row_description(meta, 64).ok()?;
+    let cols = columns.as_slice();
+
+    let (body, b) = take(a, b'D')?;
+    let row = data_row(body, 64).ok()?;
+    let cells = row.as_slice();
+
+    if cols.len() != cells.len() {
+        return None;
+    }
+
+    out.extend_from_bytes(b"T\n");
+
+    for i in 0..cols.len() {
+        if i >= cols.len() || i >= cells.len() {
+            return None;
+        }
+
+        let oid = cols[i].type_oid;
+
+        if cols[i].format != 0 || !supported(oid) {
+            return None;
+        }
+
+        let id = integer_text(oid as i64);
+        out.extend_from_bytes(id.as_bytes());
+
+        match cells[i] {
+            None => {
+                out.extend_from_bytes(b" -\n");
+            }
+            Some(raw) => {
+                out.extend_from_bytes(b" =");
+                present(oid, raw, out)?;
+                out.push(10);
+            }
+        }
+    }
+
+    let (done, c) = take(b, b'C')?;
+    let command = command_complete(done).ok()?;
+    let expected: &[u8] = b"SELECT 1";
+
+    if command != expected {
+        return None;
+    }
+
+    idle(c)?;
+
+    out.extend_from_bytes(b"C ");
+    hex(command, out);
+    out.extend_from_bytes(b"\nZ I\n");
+
+    Some(())
+}
+
+#[total]
+pub(crate) fn decode(stream: &[u8]) -> Option<Vec<u8>> {
+    let (tag, _) = stream.split_first()?;
+
+    if *tag == b'E' {
+        return error(stream);
+    }
+
+    let mut out = Vec::new();
+
+    if *tag == b'1' {
+        let (one, a) = take(stream, b'1')?;
+
+        let Ok(Ack::ParseComplete) = acknowledgement(b'1', one) else {
+            return None;
+        };
+
+        let (two, b) = take(a, b'2')?;
+
+        let Ok(Ack::BindComplete) = acknowledgement(b'2', two) else {
+            return None;
+        };
+
+        out.extend_from_bytes(b"1\n2\n");
+        success(b, &mut out)?;
+    } else {
+        success(stream, &mut out)?;
+    }
+
+    Some(out)
+}

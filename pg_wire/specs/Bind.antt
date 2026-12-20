@@ -1,0 +1,111 @@
+-- Executable serialization and functional contract for Bind.
+--
+-- PostgreSQL protocol 3.0, zero parameter format codes,
+-- zero result format codes.
+--
+-- The count and field sizes use mathematical naturals.
+-- The successful domain places every encoded length within
+-- its respective machine and protocol bounds.
+
+from Rattle.pg_wire.specs use
+    Bytes, Param, fields, fits
+
+from Rattle.pg_wire.types use
+    BindError, TooManyParams, TooLarge, PortalNul, StatementNul
+
+from RattleGenerated.Prelude use
+    List, [], None, Some, Result, Ok, Err,
+    false, length, true, ℕ,
+    ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌
+
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Bytes use IsFirstPlace
+
+-- ---- Nullable fields
+
+-- NULL has its own literal signed length representation.
+-- A present value always uses its actual length, including zero.
+
+abbrev pub field : Param → Bytes
+field None = [ 255, 255, 255, 255 ]
+field (Some bytes) =
+    big_endian 4 (length bytes.now) ++ bytes.now
+
+-- Fields alone, without a count.
+
+abbrev pub encoded : List Param → Bytes
+encoded [] = []
+encoded (p ∷ ps) = field p ++ encoded ps
+
+-- Count followed by all nullable fields in order.
+
+abbrev pub block : List Param → Bytes
+block ps = big_endian 2 (length ps) ++ encoded ps
+
+-- ---- Bind envelope
+
+-- Four bytes for the declared length.
+-- Two String terminators.
+-- Two bytes for each of the two format-code counts.
+-- Two bytes for the parameter count.
+-- The rest consists of the name bytes and the measured fields.
+
+abbrev pub size : Bytes → Bytes → List Param → ℕ
+size portal statement ps =
+    12 + length portal + length statement + fields ps
+
+abbrev pub body : Bytes → Bytes → List Param → Bytes
+body portal statement ps =
+    let nul : Bytes = [ 0 ] in
+    let formats : Bytes = [ 0, 0 ] in
+    let suffix = block ps ++ formats in
+    let named = statement ++ (nul ++ (formats ++ suffix)) in
+    portal ++ (nul ++ named)
+
+abbrev pub packet : Bytes → Bytes → List Param → Bytes
+packet portal statement ps =
+    66 ∷ (big_endian 4 (size portal statement ps)
+        ++ body portal statement ps)
+
+-- ---- Public append contract
+
+-- Every refused call preserves the original vector contents.
+-- Earlier refusals have priority over later ones.
+--
+-- For successful calls the rightmost equality specifies all
+-- appended bytes, including names, counts and payloads.
+
+abbrev pub Writes :
+    ℕ → Bytes → Bytes → List Param
+    → Bytes → Bytes → Result (Unit {0}) BindError
+    → Type 0
+
+Writes cap portal statement ps before after (Err TooManyParams) =
+    (after ≡ before)
+    × (65535 < length ps)
+
+Writes cap portal statement ps before after (Err TooLarge) =
+    (after ≡ before)
+    × (length ps ≤ 65535)
+    × (fits cap (size portal statement ps) ≡ false)
+
+Writes cap portal statement ps before after (Err (PortalNul i)) =
+    (after ≡ before)
+    × (length ps ≤ 65535)
+    × (fits cap (size portal statement ps) ≡ true)
+    × IsFirstPlace portal 0 0 (Some i)
+
+Writes cap portal statement ps before after (Err (StatementNul i)) =
+    (after ≡ before)
+    × (length ps ≤ 65535)
+    × (fits cap (size portal statement ps) ≡ true)
+    × IsFirstPlace portal 0 0 None
+    × IsFirstPlace statement 0 0 (Some i)
+
+Writes cap portal statement ps before after (Ok _) =
+    (length ps ≤ 65535)
+    × (size portal statement ps ≤ cap)
+    × (size portal statement ps ≤ 1048576)
+    × IsFirstPlace portal 0 0 None
+    × IsFirstPlace statement 0 0 None
+    × (after ≡ before ++ packet portal statement ps)

@@ -1,0 +1,95 @@
+-- PostgreSQL String decomposition.
+--
+-- A successful cut returns the bytes before the first NUL
+-- and the untouched suffix after it.
+--
+-- The independent Cut proposition describes the decomposition
+-- without invoking the executable search.
+
+from Rattle.pg_wire.specs use Bytes
+
+from RattleGenerated.Prelude use
+    Bool, Option, None, Some, [],
+    cond, eqb, false, refl, true, ℕ,
+    ◌++◌, ◌∷◌, ◌≡◌
+
+from Rattle.std.specs.System.Path.Parts use Lacks
+from native.Bool use eqb-eq-true_iff, eqb-eq-false_iff
+from std.Path use ap
+
+-- ---- Executable first-NUL search
+
+abbrev pub cut_step :
+    ℕ → Bytes → Bool → Option (Bytes × Bytes)
+    → Option (Bytes × Bytes)
+
+cut_step x xs hit later =
+    cond hit (Some ([], xs)) (
+        elim later [
+          | None ↦ None
+          | Some p ↦ Some (x ∷ p.0, p.1)
+        ])
+
+abbrev pub cut : Bytes → Option (Bytes × Bytes)
+
+cut [] = None
+cut (x ∷ xs) =
+    cut_step x xs (eqb x 0) (cut xs)
+
+-- ---- Bridges for the implementation's find_byte contract
+
+pub absent :
+    (xs : Bytes)
+    → Lacks 0 xs
+    → cut xs ≡ None
+
+absent [] _ = refl
+absent (x ∷ xs) h =
+    grind only (h.0, absent xs h.1)
+
+pub present :
+    (xs ys : Bytes)
+    → Lacks 0 xs
+    → cut (xs ++ (0 ∷ ys)) ≡ Some (xs, ys)
+
+present [] ys _ = refl
+present (x ∷ xs) ys h =
+    grind only (h.0, present xs ys h.1)
+
+-- ---- Independent successful-cut grammar
+
+abbrev pub Cut :
+    Bytes → Option (Bytes × Bytes) → Type 0
+
+Cut _ None = Unit {0}
+
+Cut xs (Some p) =
+    (xs ≡ p.0 ++ (0 ∷ p.1))
+    × Lacks 0 p.0
+
+cut_step_sound :
+    (x : ℕ) (xs : Bytes)
+    (later : Option (Bytes × Bytes))
+    → Cut xs later
+    → (hit : Bool)
+    → eqb x 0 ≡ hit
+    → Cut (x ∷ xs) (cut_step x xs hit later)
+
+cut_step_sound x xs _ _ true e =
+    (ap (λ b. b ∷ xs) ((eqb-eq-true_iff x 0).0 e),
+     tt)
+
+cut_step_sound _ _ None _ false _ = tt
+
+cut_step_sound x _ (Some p) before false e =
+    (ap (λ tail. x ∷ tail) before.0,
+     ((eqb-eq-false_iff x 0).0 e, before.1))
+
+pub cut_sound :
+    (xs : Bytes)
+    → Cut xs (cut xs)
+
+cut_sound [] = tt
+cut_sound (x ∷ xs) =
+    cut_step_sound x xs (cut xs)
+        (cut_sound xs) (eqb x 0) refl
